@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Orbit Connect
+Comment=Состояние подключения устройства через Orbit
+Exec=orbit-connect
+Icon=orbit-connect
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
