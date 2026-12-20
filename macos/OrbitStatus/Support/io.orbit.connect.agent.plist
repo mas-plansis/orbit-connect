@@ -13,6 +13,8 @@
         <key>io.orbit.connect.agent</key>
         <true/>
     </dict>
+    <key>KeepAlive</key>
+    <true/>
     <key>RunAtLoad</key>
     <true/>
     <key>ProcessType</key>

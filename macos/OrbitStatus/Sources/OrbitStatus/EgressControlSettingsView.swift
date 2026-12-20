@@ -1,4 +1,5 @@
 import Combine
+import OrbitConnectAgentProtocol
 import OrbitConnectPolicy
 import SwiftUI
 
@@ -9,6 +10,7 @@ struct EgressControlSettingsView: View {
     @State private var destination = ""
     @State private var autostartEnabled = AutostartManager.isEnabled
     @State private var autostartError = ""
+    @State private var needsApproval = AutostartManager.needsApproval
     @State private var isApplicationPickerPresented = false
     @AppStorage(
         OrbitAppearanceMode.storageKey,
@@ -33,7 +35,7 @@ struct EgressControlSettingsView: View {
         VStack(spacing: 0) {
             header
             GeometryReader { geometry in
-                let compactSidebar = geometry.size.width < 860
+                let compactSidebar = geometry.size.width < 990
 
                 HStack(spacing: 0) {
                     sidebar(compact: compactSidebar)
@@ -51,8 +53,16 @@ struct EgressControlSettingsView: View {
         }
         .frame(minWidth: 760, idealWidth: 920, minHeight: 620, idealHeight: 720)
         .background(OrbitConnectTheme.canvas)
-        .orbitAppearance()
-        .onReceive(flowRefresh) { _ in control.refreshFilterState() }
+        .onChange(of: appearanceModeRawValue) { value in
+            (OrbitAppearanceMode(rawValue: value) ?? .system).apply(to: .shared)
+        }
+        .onReceive(flowRefresh) { _ in
+            control.refreshFilterState()
+            refreshAutostart()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshAutostart()
+        }
         .sheet(isPresented: $isApplicationPickerPresented) {
             ApplicationPickerView(control: control) {
                 isApplicationPickerPresented = false
@@ -88,12 +98,19 @@ struct EgressControlSettingsView: View {
 
     private func sidebar(compact: Bool) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: compact ? 28 : 24) {
+            VStack(alignment: .leading, spacing: compact ? 14 : 24) {
                 navigationGroup(
                     "Контроль",
-                    sections: [.control],
+                    sections: [.control, .routing],
                     compact: compact
                 )
+                if compact {
+                    Capsule()
+                        .fill(.secondary.opacity(0.35))
+                        .frame(width: 28, height: 1)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityHidden(true)
+                }
                 navigationGroup(
                     "Connect",
                     sections: [.application],
@@ -195,67 +212,136 @@ struct EgressControlSettingsView: View {
     private var selectedSectionContent: some View {
         switch selectedSection {
         case .control: controlSection
+        case .routing: RoutingSettingsView(control: control)
         case .application: applicationSection
         }
     }
 
     private var controlSection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            protectionCard
-            routeCard
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("ТЕКУЩЕЕ ПОДКЛЮЧЕНИЕ")
+                        .font(.system(size: 11, weight: .bold)).tracking(1.6)
+                        .foregroundStyle(.white.opacity(0.6))
+                    HStack {
+                        Circle().fill(statusColor).frame(width: 9, height: 9)
+                        Text(control.statusTitle).font(.system(size: 20, weight: .semibold))
+                    }
+                    Text(control.statusDetail)
+                        .font(OrbitConnectTheme.bodyFont)
+                        .foregroundStyle(.white.opacity(0.72))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !control.alternative { routeCard }
+                protectionCard
+            }
+            .foregroundStyle(.white)
+            .padding(18)
+            .background(OrbitConnectTheme.connectionBackground, in: RoundedRectangle(cornerRadius: 22))
+            if control.alternative { AlternativeRouteView(control: control) }
+        }
+    }
+
+    @ViewBuilder
+    private var trustedExitDetails: some View {
+        if let address = control.configuration.expectedFinalAddresses.first {
+            Text(address).fixedSize()
+        }
+        if let summary = model.homeExitSummary {
+            HomeOrbitSummary(summary: summary)
+        } else if control.isEnabled && model.panelPaused {
+            Text("Ожидаем подключения к Orbit")
+        } else if control.configuration.expectedFinalAddresses.isEmpty {
+            Text("Ожидаем адрес от Orbit")
         }
     }
 
     private var protectionCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 12) {
-                Label("Только через доверенный выход", systemImage: "lock.shield")
-                    .font(.system(size: 16, weight: .semibold))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                OrbitSymbol.routeAltLeft.icon(18).foregroundStyle(OrbitConnectTheme.accent)
+                Text("Режим маршрута").font(.system(size: 15, weight: .semibold))
+            }
+            HStack(spacing: 12) {
+                Image(systemName: "lock.shield").foregroundStyle(OrbitConnectTheme.mint)
+                    .font(.system(size: 20))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Только через доверенный выход").font(OrbitConnectTheme.bodyFont.weight(.medium))
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) { trustedExitDetails }
+                        VStack(alignment: .leading, spacing: 5) { trustedExitDetails }
+                    }
+                    .font(OrbitConnectTheme.captionFont.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.75))
+                }
                 Spacer()
-                Toggle(
-                    "",
-                    isOn: Binding(
-                        get: { control.isEnabled },
-                        set: { control.setEnabled($0) }
-                    )
-                )
+                Toggle("Только через доверенный выход", isOn: Binding(
+                    get: { control.isEnabled }, set: { control.setEnabled($0) }
+                ))
                 .labelsHidden()
                 .toggleStyle(.switch)
+                .disabled(control.needsInstalledClient)
                 .tint(OrbitConnectTheme.accent)
             }
-            Text("Весь внешний трафик этого Mac разрешается только после подтверждения доверенного конечного публичного IP. При смене сети трафик сначала блокируется, затем Connect выполняет новую проверку.")
-                .font(OrbitConnectTheme.compactFont)
-                .foregroundStyle(.secondary)
+            .padding(12)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.14)))
+            Text("В сети привязанного Orbit доступ открывается автоматически после проверки IP. В другой сети потребуется ваше согласие. Если роутер сменит IP между проверками, часть трафика может пройти с новым адресом.")
+                .font(OrbitConnectTheme.captionFont)
+                .foregroundStyle(.white.opacity(0.75))
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 10) {
-                Image(systemName: "gearshape.2.fill")
-                    .foregroundStyle(OrbitConnectTheme.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(control.systemAgentTitle)
-                        .font(OrbitConnectTheme.compactFont.weight(.semibold))
-                    Text("Внутренний агент Orbit Connect управляет только собственным PF-якорем. Отдельного приложения и интерфейса нет.")
-                        .font(OrbitConnectTheme.captionFont)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                systemAgentAction
+            if !control.isEnabled {
+                Text("Вместе с контролем выхода включится автозапуск. При завершении сеанса Connect отключит сеть для всех пользователей Mac до следующего входа и проверки защиты.")
+                    .font(OrbitConnectTheme.captionFont)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(12)
-            .background(OrbitConnectTheme.canvas, in: RoundedRectangle(cornerRadius: 12))
-            HStack(spacing: 10) {
-                Circle().fill(statusColor).frame(width: 9, height: 9)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(control.statusTitle).font(OrbitConnectTheme.bodyFont)
-                    Text(control.statusDetail)
-                        .font(OrbitConnectTheme.captionFont)
-                        .foregroundStyle(.secondary)
-                }
+            if control.hasSystemControlProblem || control.filterState == .requiresInstallation {
+                agentStatus
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(statusColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            if control.isEnabled { startupWarning }
         }
-        .settingsCard()
+        .padding(16)
+        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.14)))
+    }
+
+    private var agentStatus: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "gearshape.2")
+                .foregroundStyle(control.hasSystemControlProblem ? Color.orange : OrbitConnectTheme.accent)
+            Text(control.systemAgentTitle).font(OrbitConnectTheme.compactFont.weight(.medium))
+            Spacer()
+            if !control.needsInstalledClient && control.filterState != .disabled { systemAgentAction }
+        }
+    }
+
+    @ViewBuilder
+    private var startupWarning: some View {
+        if !OrbitRuntime.isDevelopment && !autostartEnabled && (control.isEnabled || needsApproval) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Автозапуск не разрешён. Защита при перезагрузке недоступна.")
+                    .foregroundStyle(.orange)
+                Button("Открыть объекты входа macOS") { AutostartManager.openSettings() }
+            }
+        }
+    }
+
+    private func refreshAutostart() {
+        autostartEnabled = AutostartManager.isEnabled
+        needsApproval = AutostartManager.needsApproval
+
+    }
+
+    private func changeAutostart(_ enabled: Bool) {
+        defer { refreshAutostart() }
+        do {
+            try AutostartManager.setEnabled(enabled)
+            autostartError = ""
+        } catch {
+            autostartError = "Не удалось изменить автозапуск. Проверьте системные разрешения."
+        }
     }
 
     @ViewBuilder
@@ -265,15 +351,11 @@ struct EgressControlSettingsView: View {
             Button("Установить") { control.promptToInstallSystemAgent() }
                 .buttonStyle(.borderedProminent)
                 .tint(OrbitConnectTheme.accent)
-        case .disabled, .failed:
-            if case .failed = control.filterState {
-                Button("Повторить") { control.retrySystemAgent() }
-                    .buttonStyle(.bordered)
-            } else {
-                Label("Готов", systemImage: "checkmark.circle.fill")
-                    .font(OrbitConnectTheme.captionFont.weight(.semibold))
-                    .foregroundStyle(.green)
-            }
+        case .failed:
+            Button("Повторить") { control.retrySystemAgent() }
+                .buttonStyle(.bordered)
+        case .disabled:
+            EmptyView()
         case .installing:
             ProgressView().controlSize(.small)
         case .enabling, .enabled:
@@ -282,96 +364,11 @@ struct EgressControlSettingsView: View {
     }
 
     private var routeCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            OrbitRouteSchemeView(
-                nodes: controlRouteNodes,
-                isBlocked: control.snapshot.state == .blocked
-            )
-            Text("При смене сети схема считается недоверенной, пока Connect не подтвердит тот же конечный адрес.")
-                .font(OrbitConnectTheme.captionFont)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var controlRouteNodes: [OrbitRouteSchemeNode] {
-        let routeSteps = model.status?.routeSteps?.filter {
-            $0.role != "device" && $0.role != "internet"
-        } ?? []
-
-        if !routeSteps.isEmpty {
-            return routeSteps.enumerated().map { index, step in
-                let server = step.server?.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                ) ?? ""
-                let routeProtocol = step.protocol?.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                ) ?? ""
-                let ip = step.ip?.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                ) ?? ""
-                var details: [String] = []
-                if !routeProtocol.isEmpty {
-                    details.append("Протокол  \(routeProtocol)")
-                }
-                if !ip.isEmpty {
-                    details.append(
-                        step.role == "static_exit"
-                            ? "Финальный IP  \(ip)"
-                            : "IP выхода шага  \(ip)"
-                    )
-                }
-                if details.isEmpty {
-                    details.append(step.label)
-                }
-
-                return OrbitRouteSchemeNode(
-                    id: "\(step.role)-\(index)",
-                    title: server.isEmpty ? step.label : server,
-                    details: details,
-                    icon: routeIcon(for: step.role),
-                    tint: routeTint(for: step.role)
-                )
-            }
-        }
-
-        let finalAddress = control.configuration.expectedFinalAddresses.first
-        return [
-            OrbitRouteSchemeNode(
-                id: "static-exit",
-                title: finalAddress ?? "Статический выход",
-                details: [
-                    finalAddress.map { "Финальный IP  \($0)" }
-                        ?? "Orbit ещё не передал конечный адрес",
-                    control.snapshot.state == .blocked
-                        ? "Состояние  Маршрут остановлен"
-                        : "Состояние  Маршрут подтверждён",
-                ],
-                icon: "arrow.up.right.circle",
-                tint: control.snapshot.state == .blocked
-                    ? .red
-                    : Color(red: 0.44, green: 0.40, blue: 0.72)
-            ),
-        ]
-    }
-
-    private func routeIcon(for role: String) -> String {
-        switch role {
-        case "primary": return "server.rack"
-        case "static_exit": return "arrow.up.right.circle"
-        case "blocked": return "hand.raised.fill"
-        case "direct": return "arrow.right"
-        default: return "circle"
-        }
-    }
-
-    private func routeTint(for role: String) -> Color {
-        switch role {
-        case "static_exit": return Color(red: 0.44, green: 0.40, blue: 0.72)
-        case "direct": return .green
-        case "blocked": return .red
-        default: return OrbitConnectTheme.accent
-        }
+        OrbitRouteSchemeView(
+            nodes: model.controlRouteNodes,
+            isBlocked: model.routeBlocked,
+            confirmed: model.routeConfirmed
+        )
     }
 
     private var applicationsSection: some View {
@@ -452,7 +449,7 @@ struct EgressControlSettingsView: View {
                         .padding(.vertical, 5)
                         .background(OrbitConnectTheme.accent.opacity(0.10), in: Capsule())
                 }
-                Text("Orbit передаёт Connect конечный адрес включённого статического выхода. Connect сравнивает с ним фактический адрес устройства. Изменить значение здесь нельзя.")
+                Text("Orbit передаёт Connect конечный адрес включённого статического выхода. Connect сравнивает с ним фактический адрес устройства. Пока контроль включён, доверенный адрес не меняется.")
                     .font(OrbitConnectTheme.captionFont)
                     .foregroundStyle(.secondary)
             }
@@ -539,7 +536,7 @@ struct EgressControlSettingsView: View {
                     .foregroundStyle(.secondary)
                 Picker("Тема", selection: $appearanceModeRawValue) {
                     ForEach(OrbitAppearanceMode.allCases) { mode in
-                        Label(mode.title, systemImage: mode.icon)
+                        Text(mode.title)
                             .tag(mode.rawValue)
                     }
                 }
@@ -549,20 +546,25 @@ struct EgressControlSettingsView: View {
             .settingsCard()
 
             VStack(alignment: .leading, spacing: 12) {
-                Toggle("Запускать при входе в систему", isOn: $autostartEnabled)
+                HStack {
+                    Text("Автозапуск и защита при перезагрузке")
+                        .font(.system(size: 15, weight: .semibold))
+                    Spacer()
+                    Toggle("Автозапуск", isOn: Binding(
+                        get: { autostartEnabled }, set: changeAutostart
+                    ))
+                    .labelsHidden()
+                    .disabled(OrbitRuntime.isDevelopment || needsApproval || (control.isEnabled && autostartEnabled))
                     .toggleStyle(.switch)
                     .tint(OrbitConnectTheme.accent)
-                    .onChange(of: autostartEnabled) { enabled in
-                        do {
-                            try AutostartManager.setEnabled(enabled)
-                            autostartError = ""
-                        } catch {
-                            autostartError = "Не удалось изменить автозапуск. Проверьте системные разрешения."
-                        }
-                    }
-                Text("При автозапуске Connect остаётся в строке меню и не открывает окно.")
+                }
+                Text("Автозапуск нужен, чтобы Connect мог защитить подключение при перезагрузке Mac. Если контроль выхода включён, при завершении сеанса Connect отключит сеть для всех пользователей и восстановит её при следующем входе, когда системный агент проверит правила блокировки. При внезапном отключении питания эта защита не сработает.")
                     .font(OrbitConnectTheme.compactFont)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider()
+                agentStatus
+                startupWarning
                 if !autostartError.isEmpty {
                     Text(autostartError)
                         .font(OrbitConnectTheme.captionFont)
@@ -575,11 +577,14 @@ struct EgressControlSettingsView: View {
 
     private var statusColor: Color {
         if control.hasSystemControlProblem { return .red }
+        if control.alternativeClosed { return .red }
+        if control.alternative { return .orange }
+        if control.isEnabled && control.granted == nil && !OrbitRuntime.isDemo { return .red }
         switch control.snapshot.state {
-        case .trusted: return .green
+        case .trusted: return OrbitConnectTheme.mint
         case .blocked: return .red
         case .verifying: return .orange
-        case .disabled: return .secondary
+        case .disabled: return .gray
         }
     }
 
@@ -606,12 +611,14 @@ struct EgressControlSettingsView: View {
 }
 enum SettingsSection: String, CaseIterable, Identifiable {
     case control
+    case routing
     case application
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .routing: return "Маршрутизация"
         case .control: return "Контроль выхода"
         case .application: return "Параметры Connect"
         }
@@ -619,6 +626,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
+        case .routing: return "Правила доступа для приложений на этом Mac"
         case .control: return "Весь внешний трафик и доверенный конечный IP"
         case .application: return "Запуск и поведение приложения"
         }
@@ -626,6 +634,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
+        case .routing: return "arrow.triangle.branch"
         case .control: return "lock.shield"
         case .application: return "gearshape"
         }

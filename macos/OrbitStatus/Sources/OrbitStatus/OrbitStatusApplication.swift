@@ -27,6 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var trafficPauseAlertTracker = TrafficPauseAlertTracker()
     private var trafficPauseAlert: NSAlert?
     private var settingsWindow: NSWindow?
+    private var sessionEnding = false
+    private var explicitQuit = false
     private var terminationApproved = false
     private var terminationInProgress = false
 
@@ -39,8 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         singleInstanceGuard = guardInstance
 
+        OrbitAppearanceMode.saved.apply(to: .shared)
         installEditMenu()
-        AutostartManager.enableByDefaultIfNeeded()
+        AutostartManager.enableByDefaultIfNeeded(required: model.egressControl.isEnabled)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = StatusIconRenderer.image(state: model.state)
@@ -85,7 +88,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.quitApplication()
                 }
             )
-            .orbitAppearance()
         )
         contextHostingController = contextController
         contextPanel.contentViewController = contextController
@@ -93,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onStateChange = { [weak self] state in
             guard let self else { return }
             self.statusItem.button?.image = StatusIconRenderer.image(state: state)
-            self.updateTrafficPauseAlert(isBlocked: state == .blocked)
+            self.updateTrafficPauseAlert(isBlocked: self.model.status?.trafficBlocked == true && state == .blocked)
             DispatchQueue.main.async {
                 self.resizeStatusPanelIfNeeded()
             }
@@ -217,6 +219,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func observeWorkspaceChanges() {
         let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            workspaceCenter.addObserver(forName: NSWorkspace.willPowerOffNotification,
+                                        object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sessionEnding = true }
+            }
+        )
         workspaceObservers.append(
             workspaceCenter.addObserver(
                 forName: NSWorkspace.activeSpaceDidChangeNotification,
@@ -371,6 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitApplication() {
+        explicitQuit = true
         NSApplication.shared.terminate(nil)
     }
 
@@ -378,7 +387,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !terminationApproved else { return .terminateNow }
         guard !terminationInProgress else { return .terminateLater }
         guard model.egressControl.isEnabled else { return .terminateNow }
-        guard confirmProtectedQuit() else { return .terminateCancel }
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let reason = event?.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.enumCodeValue
+            ?? event?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.enumCodeValue
+        let systemQuit = reason.map {
+            [kAERestart, kAEShutDown, kAEReallyLogOut, kAELogOut].contains($0)
+        } ?? false
+        if !explicitQuit && (sessionEnding || systemQuit) && model.egressControl.protectRestart {
+            sessionEnding = false
+            terminationInProgress = true
+            model.egressControl.prepareRestart { [weak self, weak sender] result in
+                guard let self, let sender, self.terminationInProgress else { return }
+                self.terminationInProgress = false
+                switch result {
+                case .success:
+                    self.terminationApproved = true
+                    sender.reply(toApplicationShouldTerminate: true)
+                case .failure(let error):
+                    sender.reply(toApplicationShouldTerminate: false)
+                    let alert = NSAlert()
+                    alert.messageText = "Не удалось подготовить безопасную перезагрузку"
+                    alert.informativeText = error.localizedDescription
+                    alert.runModal()
+                }
+            }
+            return .terminateLater
+        }
+        // Logout and shutdown must never persist an opt-out.
+        guard explicitQuit else {
+            model.egressControl.invalidate(reason: "Завершение сеанса")
+            return .terminateNow
+        }
+        explicitQuit = false
+        guard ProtectionPrompt.confirm(
+            title: "Закрыть Orbit Connect?", action: "Закрыть",
+            detail: "После закрытия внешний трафик станет доступен без проверки конечного IP."
+        ) else { return .terminateCancel }
         terminationInProgress = true
         model.egressControl.disableForApplicationTermination { [weak self, weak sender] result in
             guard let self, let sender else { return }
@@ -393,37 +437,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return .terminateLater
-    }
-
-    private func confirmProtectedQuit() -> Bool {
-        let code = String(format: "%04d", Int.random(in: 0 ... 9999))
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = "Закрыть Orbit Connect?"
-        alert.informativeText = "Контроль доверенного выхода включён. Перед закрытием Orbit Connect снимет собственную системную блокировку, и внешний трафик снова станет доступен без проверки конечного IP. Введите код \(code), чтобы подтвердить действие."
-        alert.addButton(withTitle: "Закрыть")
-        alert.addButton(withTitle: "Отменить")
-        alert.buttons.first?.hasDestructiveAction = true
-
-        let field = NSTextField(string: "")
-        field.placeholderString = "Код из 4 цифр"
-        field.alignment = .center
-        field.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
-        field.frame = NSRect(x: 0, y: 0, width: 260, height: 30)
-        alert.accessoryView = field
-
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
-        guard field.stringValue == code else {
-            let failure = NSAlert()
-            failure.alertStyle = .warning
-            failure.messageText = "Код не совпал"
-            failure.informativeText = "Orbit Connect продолжает работать."
-            failure.addButton(withTitle: "Готово")
-            failure.runModal()
-            return false
-        }
-        return true
     }
 
     private func showTerminationFailure(_ error: Error) {
@@ -536,6 +549,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func confirmUnlink() {
+        if model.egressControl.isEnabled {
+            if ProtectionPrompt.confirm(
+                title: "Разорвать связь с Orbit?", action: "Разорвать связь",
+                detail: "Приложение потеряет доступ к Orbit. Контроль выхода останется включён."
+            ) {
+                model.deleteLink()
+            }
+            return
+        }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Разорвать связь приложения с устройством?"

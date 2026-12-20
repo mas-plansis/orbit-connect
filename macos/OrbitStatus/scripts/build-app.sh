@@ -34,6 +34,7 @@ cp "$agent_path" "$app_dir/Contents/Resources/OrbitConnectAgent"
 cp "$project_dir/Support/io.orbit.connect.agent.plist" \
     "$app_dir/Contents/Resources/io.orbit.connect.agent.plist"
 cp "$project_dir/Resources/OrbitMenuIcon.png" "$app_dir/Contents/Resources/OrbitMenuIcon.png"
+cp "$project_dir/Resources/Tabler-LICENSE.txt" "$app_dir/Contents/Resources/Tabler-LICENSE.txt"
 cp "$project_dir/Resources/AppIcon.icns" "$app_dir/Contents/Resources/AppIcon.icns"
 
 sed "s/@VERSION@/$version/g" \

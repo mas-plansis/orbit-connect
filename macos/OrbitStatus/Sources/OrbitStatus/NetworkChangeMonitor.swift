@@ -1,9 +1,10 @@
 import Darwin
 import Foundation
 import Network
+import OrbitConnectAgentProtocol
 
 final class NetworkChangeMonitor {
-    var onChange: (() -> Void)?
+    var onChange: ((_ physicalChange: Bool) -> Void)?
 
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "orbit.connect.network-change")
@@ -11,6 +12,7 @@ final class NetworkChangeMonitor {
     private var lastSignature: NetworkSignature?
 
     private struct NetworkSignature: Equatable {
+        let gateway: String?
         let interfaces: [String]
         let addresses: [String]
     }
@@ -29,7 +31,10 @@ final class NetworkChangeMonitor {
             }
             guard signature != previous else { return }
             lastSignature = signature
-            onChange?()
+            let physicalChange = previous.gateway != signature.gateway ||
+                previous.interfaces != signature.interfaces ||
+                previous.addresses.filter { !$0.hasPrefix("utun") } != signature.addresses.filter { !$0.hasPrefix("utun") }
+            onChange?(physicalChange)
         }
         monitor.start(queue: queue)
     }
@@ -50,10 +55,12 @@ final class NetworkChangeMonitor {
             .sorted()
         guard !interfaces.isEmpty else { return nil }
 
+        let gateway = interfaces.lazy.compactMap { RouteIdentity.networkID(interface: $0) }.first
         var addresses: [String] = []
         var pointer: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&pointer) == 0, let first = pointer else {
             return NetworkSignature(
+                gateway: gateway,
                 interfaces: interfaces,
                 addresses: []
             )
@@ -64,7 +71,7 @@ final class NetworkChangeMonitor {
         while let item = current {
             defer { current = item.pointee.ifa_next }
             let name = String(cString: item.pointee.ifa_name)
-            guard interfaces.contains(name), let address = item.pointee.ifa_addr else {
+            guard interfaces.contains(name) || name.hasPrefix("utun"), let address = item.pointee.ifa_addr else {
                 continue
             }
             let family = Int32(address.pointee.sa_family)
@@ -79,9 +86,10 @@ final class NetworkChangeMonitor {
                 0,
                 NI_NUMERICHOST
             ) == 0 else { continue }
-            addresses.append(String(cString: host))
+            addresses.append(name + "/" + String(if_nametoindex(item.pointee.ifa_name)) + "/" + String(cString: host))
         }
         return NetworkSignature(
+            gateway: gateway,
             interfaces: interfaces,
             addresses: addresses.sorted()
         )
