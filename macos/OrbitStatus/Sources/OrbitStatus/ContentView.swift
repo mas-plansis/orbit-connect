@@ -12,12 +12,19 @@ struct ContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            if model.isPaired {
+            if model.egressControl.alternative {
+                AlternativeRouteView(control: model.egressControl)
+            } else if model.isPaired {
                 status
             } else {
                 pairing
             }
-            if !model.errorMessage.isEmpty {
+            if model.panelPaused && !model.egressControl.alternative {
+                Text("Ожидаем доступ к локальной панели Orbit")
+                    .font(OrbitConnectTheme.captionFont)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !model.errorMessage.isEmpty && !model.egressControl.alternative {
                 Label(model.errorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(OrbitConnectTheme.captionFont)
                     .foregroundStyle(.red)
@@ -32,7 +39,6 @@ struct ContentView: View {
         .frame(width: 400)
         .fixedSize(horizontal: false, vertical: true)
         .clipShape(RoundedRectangle(cornerRadius: 20))
-        .orbitAppearance()
     }
 
     private var header: some View {
@@ -52,7 +58,7 @@ struct ContentView: View {
                     Text("Orbit Connect")
                         .font(OrbitConnectTheme.titleFont)
                         .foregroundStyle(ink)
-                    Text("v\(model.currentVersion)")
+                    Text(OrbitRuntime.isDemo ? "Демо" : "v\(model.currentVersion)")
                         .font(OrbitConnectTheme.captionFont)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 7)
@@ -75,7 +81,7 @@ struct ContentView: View {
             Label("Связать с Orbit", systemImage: "link")
                 .font(OrbitConnectTheme.bodyFont)
                 .foregroundStyle(ink)
-            Text("В Orbit откройте Устройства, выберите меню устройства и нажмите «Связать по ключу».")
+            Text("В разделе «Устройства» выберите компьютер, откройте «Связь с приложением» и нажмите «Создать ключ».")
                 .font(OrbitConnectTheme.compactFont)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -100,29 +106,38 @@ struct ContentView: View {
 
     private var status: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if model.egressControl.isEnabled && model.state == .blocked {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(model.egressControl.statusTitle, systemImage: "lock.shield")
+                        .foregroundStyle(.red)
+                    Text(model.egressControl.statusDetail)
+                        .font(OrbitConnectTheme.compactFont)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .orbitCard(border: border)
+            }
             if model.status?.trafficBlocked == true {
                 staticExitProtection
             }
 
             compactSummary
 
+            let routeSteps = model.displayedRouteSteps
             if !routeSteps.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
-                        Label(
-                            "Маршрут",
-                            systemImage: "point.topleft.down.curvedto.point.bottomright.up"
-                        )
-                        .font(OrbitConnectTheme.bodyFont)
-                        .foregroundStyle(ink)
+                        OrbitSymbol.route.icon(18).foregroundStyle(accent)
+                        Text("Маршрут")
+                            .font(OrbitConnectTheme.bodyFont)
+                            .foregroundStyle(ink)
 
                         Spacer()
 
                         HStack(spacing: 5) {
                             Circle()
-                                .fill(model.status?.trafficBlocked == true ? Color.red : accent)
+                                .fill(model.routeBlocked ? Color.red : accent)
                                 .frame(width: 7, height: 7)
-                            Text(model.status?.trafficBlocked == true ? "Остановлен" : "\(routeSteps.count) узла")
+                            Text(model.routeBlocked ? "Остановлен" : "\(routeSteps.count) узла")
                                 .font(OrbitConnectTheme.captionFont)
                                 .foregroundStyle(.secondary)
                         }
@@ -132,10 +147,9 @@ struct ContentView: View {
                         ForEach(Array(routeSteps.enumerated()), id: \.offset) { index, step in
                             compactRouteRow(step)
                             if index < routeSteps.count - 1 {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(accent)
-                                    .frame(width: 34, height: 14)
+                                (model.routeBlocked ? OrbitSymbol.x : .arrowDown).icon(16)
+                                    .foregroundStyle(model.routeBlocked ? Color.red : accent)
+                                    .frame(width: OrbitMenuRouteIcon.side, height: 16)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
@@ -212,54 +226,6 @@ struct ContentView: View {
         }
     }
 
-    private var routeSteps: [ClientRouteStep] {
-        if let steps = model.status?.routeSteps, !steps.isEmpty {
-            return steps
-        }
-        return (model.status?.chain ?? []).enumerated().map { index, label in
-            let role: String
-            if index == 0 {
-                role = "device"
-            } else if label == "Интернет" {
-                role = "internet"
-            } else if label == "Напрямую" {
-                role = "direct"
-            } else {
-                role = "primary"
-            }
-            return ClientRouteStep(
-                role: role,
-                label: label,
-                server: nil,
-                protocol: nil,
-                ip: nil,
-                countryCode: nil
-            )
-        }
-    }
-
-    private func routeIcon(for role: String) -> String {
-        switch role {
-        case "device": return "laptopcomputer"
-        case "primary": return "server.rack"
-        case "static_exit": return "arrow.up.right.circle"
-        case "blocked": return "hand.raised.fill"
-        case "direct": return "arrow.right"
-        case "internet": return "globe"
-        default: return "circle"
-        }
-    }
-
-    private func routeColor(for role: String) -> Color {
-        switch role {
-        case "static_exit": return Color(red: 0.44, green: 0.40, blue: 0.72)
-        case "direct": return .green
-        case "internet": return .green
-        case "blocked": return .red
-        default: return accent
-        }
-    }
-
     private func compactRouteRow(_ step: ClientRouteStep) -> some View {
         let server = step.server?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let routeProtocol = step.protocol?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -271,14 +237,9 @@ struct ContentView: View {
         ]
         .compactMap { $0 }
         .joined(separator: " · ")
-        let tint = routeColor(for: step.role)
 
         return HStack(spacing: 11) {
-            Image(systemName: routeIcon(for: step.role))
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 34, height: 34)
-                .background(tint.opacity(0.10), in: Circle())
+            OrbitMenuRouteIcon(role: step.role, confirmed: model.routeConfirmed, blocked: model.routeBlocked)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(step.label)
@@ -290,15 +251,15 @@ struct ContentView: View {
                         .font(OrbitConnectTheme.captionFont)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .truncationMode(.tail)
+                        .help(detail)
                 }
             }
 
             Spacer(minLength: 6)
 
-            if step.role == "static_exit" {
-                Image(systemName: model.status?.trafficBlocked == true ? "xmark.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(model.status?.trafficBlocked == true ? Color.red : tint)
+            if step.role == "static_exit" && model.routeBlocked {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
             }
         }
         .padding(.vertical, 6)
@@ -307,10 +268,17 @@ struct ContentView: View {
 
     private var compactSummary: some View {
         VStack(spacing: 0) {
+            if let summary = model.homeExitSummary {
+                HomeOrbitSummary(summary: summary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                Divider().overlay(border).padding(.leading, 14)
+            }
             compactSummaryRow(
                 title: "Конечный адрес",
                 text: model.status?.finalIP ?? "Не определён",
-                icon: "network",
+                icon: .world,
                 tint: accent
             )
 
@@ -321,7 +289,8 @@ struct ContentView: View {
             compactSummaryRow(
                 title: "Регион",
                 text: model.regionName,
-                icon: "flag.fill",
+                icon: .help,
+                flag: model.regionFlag,
                 tint: Color(red: 0.44, green: 0.40, blue: 0.72)
             )
         }
@@ -332,7 +301,8 @@ struct ContentView: View {
     private func compactSummaryRow(
         title: String,
         text: String,
-        icon: String,
+        icon: OrbitSymbol,
+        flag: String? = nil,
         tint: Color
     ) -> some View {
         HStack(spacing: 12) {
@@ -349,11 +319,15 @@ struct ContentView: View {
 
             Spacer(minLength: 12)
 
-            Image(systemName: icon)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 36, height: 36)
-                .background(tint.opacity(0.10), in: Circle())
+            Group {
+                if let flag {
+                    Text(flag).font(.system(size: 22)).accessibilityHidden(true)
+                } else {
+                    icon.icon(21).foregroundStyle(tint)
+                }
+            }
+            .frame(width: 36, height: 36)
+            .background(tint.opacity(0.10), in: Circle())
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -374,5 +348,23 @@ private extension View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(OrbitConnectTheme.card, in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(border))
+    }
+}
+
+struct HomeOrbitSummary: View {
+    let summary: ClientStatus.HomeExitSummary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: "link").foregroundStyle(OrbitConnectTheme.accent)
+                Text("Orbit на связи")
+            }
+            if let notice = summary.notice {
+                Text(notice)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(OrbitConnectTheme.captionFont)
     }
 }

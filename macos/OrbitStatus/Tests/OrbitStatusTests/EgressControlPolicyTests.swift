@@ -3,6 +3,23 @@ import OrbitConnectPolicy
 import XCTest
 
 final class EgressControlPolicyTests: XCTestCase {
+    func testConfirmationRequiresExactFourDigits() {
+        XCTAssertTrue(ConfirmationCode.matches("0012", expected: "0012"))
+        for invalid in ["", "12", "0013", "0012 ", "0012\n", "００１２"] {
+            XCTAssertFalse(ConfirmationCode.matches(invalid, expected: "0012"))
+        }
+        XCTAssertFalse(ConfirmationCode.matches("abcd", expected: "abcd"))
+    }
+
+    func testHomeCannotReplaceReferenceWhileProtected() {
+        var policy = configuration()
+        XCTAssertFalse(policy.learnReference("203.0.113.11"))
+        XCTAssertEqual(policy.expectedFinalAddresses, ["203.0.113.10"])
+        policy.isEnabled = false
+        XCTAssertTrue(policy.learnReference("203.0.113.11"))
+        XCTAssertEqual(policy.expectedFinalAddresses, ["203.0.113.11"])
+    }
+
     func testDisabledControlAllowsTraffic() {
         XCTAssertEqual(
             EgressControlEvaluator.decision(

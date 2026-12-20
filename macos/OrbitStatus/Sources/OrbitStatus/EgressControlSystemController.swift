@@ -26,8 +26,14 @@ final class EgressControlSystemController {
         self.fileManager = fileManager
     }
 
+    static let locationMessage = "Запустите Orbit Connect из папки «Программы». Из другого каталога управлять системным агентом нельзя."
+
+    var hasClientLocation: Bool {
+        Bundle.main.executableURL?.resolvingSymlinksInPath().path == OrbitConnectAgentConstants.clientExecutablePath
+    }
+
     var isInstalled: Bool {
-        guard fileManager.isExecutableFile(atPath: OrbitConnectAgentConstants.helperPath),
+        guard hasClientLocation, fileManager.isExecutableFile(atPath: OrbitConnectAgentConstants.helperPath),
               fileManager.fileExists(atPath: OrbitConnectAgentConstants.launchDaemonPath),
               let expected = try? String(
                   contentsOfFile: OrbitConnectAgentConstants.clientHashPath,
@@ -41,6 +47,10 @@ final class EgressControlSystemController {
     func install(completion: @escaping (Result<Void, Error>) -> Void) {
         guard !OrbitRuntime.isDemo else {
             completion(.success(()))
+            return
+        }
+        guard hasClientLocation else {
+            completion(.failure(ControllerError.unavailable(Self.locationMessage)))
             return
         }
         guard let helper = bundledResource("OrbitConnectAgent"),
@@ -68,15 +78,15 @@ final class EgressControlSystemController {
         DispatchQueue.global(qos: .userInitiated).async {
             defer { try? self.fileManager.removeItem(at: temporaryHash) }
             let command = [
+                "set -e",
                 "/usr/bin/install -d -o root -g wheel -m 755 /Library/PrivilegedHelperTools",
                 "/usr/bin/install -d -o root -g wheel -m 700 '/Library/Application Support/OrbitConnect'",
                 "/usr/bin/install -o root -g wheel -m 755 \(Self.shellQuote(helper.path)) \(Self.shellQuote(OrbitConnectAgentConstants.helperPath))",
                 "/usr/bin/install -o root -g wheel -m 644 \(Self.shellQuote(daemon.path)) \(Self.shellQuote(OrbitConnectAgentConstants.launchDaemonPath))",
                 "/usr/bin/install -o root -g wheel -m 644 \(Self.shellQuote(temporaryHash.path)) \(Self.shellQuote(OrbitConnectAgentConstants.clientHashPath))",
                 "/bin/launchctl bootout system/\(OrbitConnectAgentConstants.machServiceName) >/dev/null 2>&1 || true",
-                "/bin/launchctl bootstrap system \(Self.shellQuote(OrbitConnectAgentConstants.launchDaemonPath)) || true",
-                "/bin/launchctl enable system/\(OrbitConnectAgentConstants.machServiceName) || true",
-                "/bin/launchctl kickstart -k system/\(OrbitConnectAgentConstants.machServiceName) || true",
+                "/bin/launchctl enable system/\(OrbitConnectAgentConstants.machServiceName)",
+                "/bin/launchctl bootstrap system \(Self.shellQuote(OrbitConnectAgentConstants.launchDaemonPath))",
             ].joined(separator: "; ")
             let source = "do shell script \(Self.appleScriptQuote(command)) with administrator privileges"
             guard let script = NSAppleScript(source: source) else {
@@ -101,6 +111,10 @@ final class EgressControlSystemController {
             completion(.enabled)
             return
         }
+        guard hasClientLocation else {
+            completion(.failed(Self.locationMessage))
+            return
+        }
         guard isInstalled else {
             completion(.requiresInstallation)
             return
@@ -108,29 +122,35 @@ final class EgressControlSystemController {
         requestStatus { result in
             switch result {
             case let .success(status):
-                completion(status.enforcement == .disabled ? .disabled : .enabled)
+                if let error = status.message { completion(.failed(error)) }
+                else { completion(status.enforcement == .disabled ? .disabled : .enabled) }
+            case .failure(ControllerError.missing):
+                completion(.requiresInstallation)
             case let .failure(error):
                 completion(.failed(error.localizedDescription))
             }
         }
     }
 
-    func enable(
-        configuration: EgressControlConfiguration,
-        snapshot: EgressTrustSnapshot,
-        completion: @escaping (Result<EgressControlCoordinator.FilterState, Error>) -> Void
-    ) {
-        apply(configuration: configuration, snapshot: snapshot) { result in
-            completion(result.map { .enabled })
-        }
-    }
-
     func reconcile(
         configuration: EgressControlConfiguration,
         snapshot: EgressTrustSnapshot,
+        route: RouteIdentity?,
+        exceptions: [TunnelServer],
+        routing: [RoutingRule],
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
-        apply(configuration: configuration, snapshot: snapshot, completion: completion)
+        apply(configuration: configuration, snapshot: snapshot, route: route, exceptions: exceptions, routing: routing, completion: completion)
+    }
+
+    func prepareRestart(completion: @escaping (Result<Void, Error>) -> Void) {
+        guard !OrbitRuntime.isDevelopment, isInstalled else {
+            completion(.failure(ControllerError.missing))
+            return
+        }
+        var request = OrbitConnectAgentPolicy(enabled: true)
+        request.prepareRestart = true
+        send(policy: request, completion: completion)
     }
 
     func disable(completion: @escaping (Result<Void, Error>) -> Void) {
@@ -140,6 +160,9 @@ final class EgressControlSystemController {
     private func apply(
         configuration: EgressControlConfiguration,
         snapshot: EgressTrustSnapshot,
+        route: RouteIdentity?,
+        exceptions: [TunnelServer],
+        routing: [RoutingRule],
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
         guard isInstalled else {
@@ -150,17 +173,20 @@ final class EgressControlSystemController {
             guard snapshot.state == .trusted, let confirmedAt = snapshot.confirmedAt else {
                 return nil
             }
-            return confirmedAt.addingTimeInterval(configuration.confirmationLifetime)
+            return confirmedAt.addingTimeInterval(OrbitConnectAgentConstants.maximumLease)
         }()
-        send(
-            policy: OrbitConnectAgentPolicy(
-                enabled: configuration.isEnabled,
-                expectedAddress: configuration.expectedFinalAddresses.first,
-                observedAddress: snapshot.finalAddress,
-                trustedUntil: trustedUntil
-            ),
-            completion: completion
+        var policy = OrbitConnectAgentPolicy(
+            enabled: configuration.isEnabled,
+            expectedAddress: configuration.expectedFinalAddresses.first,
+            observedAddress: snapshot.finalAddress,
+            trustedUntil: trustedUntil,
+            route: route,
+            exceptions: exceptions,
+            routing: routing,
+            allowProbe: route == nil && configuration.expectedFinalAddresses.first != nil
         )
+        policy.physicalNetworkID = (route ?? RouteIdentity.current())?.networkID
+        send(policy: policy, completion: completion)
     }
 
     private func requestStatus(
@@ -182,6 +208,10 @@ final class EgressControlSystemController {
         policy: OrbitConnectAgentPolicy,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
+        guard hasClientLocation else {
+            completion(.failure(ControllerError.unavailable(Self.locationMessage)))
+            return
+        }
         guard let data = try? JSONEncoder().encode(policy) else {
             completion(.failure(ControllerError.commandFailed("Не удалось сформировать политику")))
             return
@@ -192,10 +222,26 @@ final class EgressControlSystemController {
             completion(.failure(ControllerError.unavailable("Не удалось подключиться к системному агенту")))
             return
         }
-        proxy.apply(policy: data) { replyData in
-            connection.invalidate()
-            Self.decode(replyData) { (result: Result<OrbitConnectAgentStatus, Error>) in
-                completion(result.map { _ in () })
+        // An older helper would interpret a matching IP as a request to flush its anchor.
+        // Check the peer on the same connection before sending any grant.
+        proxy.status { response in
+            Self.decode(response) { (peer: Result<OrbitConnectAgentStatus, Error>) in
+                guard case .success = peer else {
+                    connection.invalidate()
+                    completion(peer.map { _ in () })
+                    return
+                }
+                proxy.apply(policy: data) { replyData in
+                    connection.invalidate()
+                    Self.decode(replyData) { (result: Result<OrbitConnectAgentStatus, Error>) in
+                        completion(result.flatMap { status in
+                            guard status.confirms(policy) else {
+                                return .failure(ControllerError.commandFailed(status.message ?? "Маршрут изменился. Повторяем проверку."))
+                            }
+                            return .success(())
+                        })
+                    }
+                }
             }
         }
     }
@@ -215,7 +261,7 @@ final class EgressControlSystemController {
         return connection
     }
 
-    private static func decode(
+    static func decode(
         _ data: Data,
         completion: @escaping (Result<OrbitConnectAgentStatus, Error>) -> Void
     ) {
@@ -224,6 +270,9 @@ final class EgressControlSystemController {
             if let error = reply.error { throw ControllerError.commandFailed(error) }
             guard let status = reply.status else {
                 throw ControllerError.unavailable("Системный агент вернул пустой ответ")
+            }
+            guard status.routePolicyVersion == OrbitConnectAgentConstants.routePolicyVersion else {
+                throw ControllerError.missing
             }
             completion(.success(status))
         } catch {

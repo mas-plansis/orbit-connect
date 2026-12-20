@@ -18,32 +18,36 @@ enum OrbitAppearanceMode: String, CaseIterable, Identifiable {
         }
     }
 
-    var icon: String {
-        switch self {
-        case .system: return "circle.lefthalf.filled"
-        case .light: return "sun.max"
-        case .dark: return "moon"
-        }
+
+    static var saved: Self {
+        Self(rawValue: OrbitRuntime.defaults.string(forKey: storageKey) ?? "") ?? .system
     }
 
-    var colorScheme: ColorScheme? {
+    @MainActor
+    func apply(to application: NSApplication) {
         switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
+        case .system: application.appearance = nil
+        case .light: application.appearance = NSAppearance(named: .aqua)
+        case .dark: application.appearance = NSAppearance(named: .darkAqua)
         }
     }
 }
 
 enum OrbitConnectTheme {
-    static let accent = Color(red: 0.12, green: 0.72, blue: 0.68)
+    static let accent = Color(red: 0.16, green: 0.73, blue: 0.70)
+    static let mint = Color(red: 0.61, green: 0.96, blue: 0.82)
+    static let lavender = Color(red: 0.71, green: 0.66, blue: 0.98)
+    static let connectionBackground = LinearGradient(
+        colors: [Color(red: 0.12, green: 0.16, blue: 0.23), Color(red: 0.01, green: 0.025, blue: 0.09)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
     static let canvas = dynamicColor(
         light: NSColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 1),
-        dark: NSColor(srgbRed: 0.055, green: 0.075, blue: 0.105, alpha: 1)
+        dark: NSColor(srgbRed: 0.025, green: 0.045, blue: 0.10, alpha: 1)
     )
     static let sidebar = dynamicColor(
         light: NSColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 1),
-        dark: NSColor(srgbRed: 0.086, green: 0.118, blue: 0.153, alpha: 1)
+        dark: NSColor(srgbRed: 0.06, green: 0.09, blue: 0.16, alpha: 1)
     )
     static let border = dynamicColor(
         light: NSColor(srgbRed: 0.87, green: 0.90, blue: 0.94, alpha: 1),
@@ -52,7 +56,7 @@ enum OrbitConnectTheme {
     static let ink = Color(nsColor: .labelColor)
     static let card = dynamicColor(
         light: .white,
-        dark: NSColor(srgbRed: 0.09, green: 0.12, blue: 0.16, alpha: 1)
+        dark: NSColor(srgbRed: 0.09, green: 0.12, blue: 0.20, alpha: 1)
     )
 
     static let titleFont = Font.system(size: 16, weight: .regular)
@@ -67,24 +71,5 @@ enum OrbitConnectTheme {
                 appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
             }
         )
-    }
-}
-
-private struct OrbitAppearanceModifier: ViewModifier {
-    @AppStorage(
-        OrbitAppearanceMode.storageKey,
-        store: OrbitRuntime.defaults
-    ) private var modeRawValue = OrbitAppearanceMode.system.rawValue
-
-    func body(content: Content) -> some View {
-        content.preferredColorScheme(
-            OrbitAppearanceMode(rawValue: modeRawValue)?.colorScheme
-        )
-    }
-}
-
-extension View {
-    func orbitAppearance() -> some View {
-        modifier(OrbitAppearanceModifier())
     }
 }

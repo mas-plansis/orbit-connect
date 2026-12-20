@@ -69,6 +69,14 @@ public struct ProtectedDestination: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public extension EgressControlConfiguration {
+    mutating func learnReference(_ address: String) -> Bool {
+        guard !isEnabled, !address.isEmpty, expectedFinalAddresses != [address] else { return false }
+        expectedFinalAddresses = [address]
+        return true
+    }
+}
+
 public struct EgressControlConfiguration: Codable, Equatable, Sendable {
     public var isEnabled: Bool
     public var expectedFinalAddresses: [String]
@@ -368,5 +376,11 @@ private struct IPv4CIDR {
             address = (address << 8) | UInt32(value)
         }
         return address
+    }
+}
+
+public enum ConfirmationCode {
+    public static func matches(_ input: String, expected: String) -> Bool {
+        input.utf8.count == 4 && input.utf8.allSatisfy { (48...57).contains($0) } && input == expected
     }
 }

@@ -1,17 +1,256 @@
 import SwiftUI
 
+private extension OrbitSymbol {
+    static func routeSymbol(for role: String) -> OrbitSymbol {
+        switch role {
+        case "device": return .router
+        case "primary": return .network
+        case "static_exit": return .routeAltLeft
+        case "blocked": return .handStop
+        case "direct": return .arrowRight
+        case "internet": return .world
+        default: return .help
+        }
+    }
+}
+
+struct OrbitMenuRouteIcon: View {
+    static let side: CGFloat = 36
+    let role: String
+    let confirmed: Bool
+    let blocked: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let navy = Color(red: 0.02, green: 0.04, blue: 0.10)
+    private let emerald = Color(red: 0.43, green: 0.91, blue: 0.72)
+    private var endpoint: Bool { role == "device" || role == "internet" }
+    private var tint: Color {
+        switch role {
+        case "device", "internet":
+            if blocked { return Color(red: 1, green: 0.64, blue: 0.69) }
+            return confirmed ? emerald : Color(red: 0.65, green: 0.70, blue: 0.79)
+        case "primary":
+            return colorScheme == .dark
+                ? Color(red: 21/255, green: 154/255, blue: 203/255)
+                : Color(red: 50/255, green: 189/255, blue: 180/255)
+        case "static_exit": return OrbitConnectTheme.lavender
+        case "direct": return emerald
+        case "blocked": return Color(red: 1, green: 0.64, blue: 0.69)
+        default: return .white
+        }
+    }
+
+    private var foreground: Color {
+        if role == "static_exit" { return Color(red: 0.87, green: 0.84, blue: 1) }
+        if endpoint && confirmed && !blocked { return OrbitConnectTheme.mint }
+        return tint
+    }
+
+    var body: some View {
+        let shape = endpoint ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: 11))
+        let primary = role == "primary"
+        OrbitSymbol.routeSymbol(for: role).icon(20)
+            .foregroundStyle(foreground)
+            .frame(width: Self.side, height: Self.side)
+            .background {
+                // Recreate the dark route surface under the translucent Orbit tones.
+                ZStack {
+                    navy
+                    if endpoint {
+                        tint.opacity(0.10)
+                        Circle().fill(tint.opacity(0.10))
+                            .overlay(Circle().stroke(tint.opacity(0.15)))
+                            .padding(4)
+                        if role == "internet" && confirmed && !blocked {
+                            Circle().stroke(tint.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                .padding(2)
+                        }
+                    } else {
+                        tint.opacity(primary ? 0.14 : 0.10)
+                        LinearGradient(colors: [tint.opacity(primary ? 0.126 : 0.112), .clear],
+                                       startPoint: .top, endPoint: .bottom)
+                        tint.opacity(primary ? 0.20 : 0.15)
+                    }
+                }.clipShape(shape)
+            }
+            .overlay(shape.stroke(tint.opacity(endpoint ? 0.55 : (primary ? 0.30 : 0.25)))
+                .padding(0.5))
+            .overlay(alignment: .bottomTrailing) {
+                if role == "device" || (primary && confirmed && !blocked) {
+                    let badge = primary ? AnyShape(RoundedRectangle(cornerRadius: 5)) : AnyShape(Circle())
+                    (primary ? OrbitSymbol.shieldCheck : .deviceDesktop).icon(11)
+                        .foregroundStyle(navy)
+                        .frame(width: 16, height: 16)
+                        .background(primary ? Color(red: 0.20, green: 0.83, blue: 0.60) : tint, in: badge)
+                        .overlay(badge.stroke(navy, lineWidth: 1.25))
+                        .offset(x: 3, y: 3)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+struct OrbitRouteIcon: View {
+    let role: String
+    let tint: Color
+    let size: CGFloat
+    var confirmed = false
+
+    var body: some View {
+        let endpoint = role == "device" || role == "internet"
+        let primary = role == "primary"
+        let shape = endpoint ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: size * 0.3))
+        let navy = Color(red: 0.008, green: 0.024, blue: 0.09)
+        OrbitSymbol.routeSymbol(for: role).icon(size * (endpoint ? 0.41 : 0.5))
+            .foregroundStyle(role == "static_exit" && tint == OrbitConnectTheme.lavender
+                ? Color(red: 0.87, green: 0.84, blue: 1) : tint)
+            .frame(width: size, height: size)
+            .background(tint.opacity(endpoint ? 0.10 : (primary ? 0.20 : 0.15)), in: shape)
+            .overlay(shape.stroke(tint.opacity(endpoint ? 0.55 : (primary ? 0.30 : 0.25)), lineWidth: endpoint ? 2 : 1))
+            .background {
+                if endpoint {
+                    Circle().fill(tint.opacity(0.10))
+                        .overlay(Circle().stroke(tint.opacity(0.15)))
+                        .padding(size * 0.10)
+                    if role == "internet" && confirmed {
+                        Circle().stroke(tint.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                            .padding(size * 0.05)
+                    }
+                }
+            }
+            .shadow(color: tint.opacity(endpoint ? 0.18 : 0), radius: 14)
+            .overlay(alignment: .bottomTrailing) {
+                if role == "device" {
+                    OrbitSymbol.deviceDesktop.icon(size * 0.21)
+                        .foregroundStyle(navy)
+                        .frame(width: size * 0.35, height: size * 0.35)
+                        .background(tint, in: Circle())
+                        .overlay(Circle().stroke(navy, lineWidth: 1.5))
+                } else if primary && confirmed {
+                    let green = Color(red: 0.20, green: 0.83, blue: 0.60)
+                    OrbitSymbol.shieldCheck.icon(size * 0.4)
+                        .foregroundStyle(navy)
+                        .frame(width: size * 0.6, height: size * 0.6)
+                        .background(green, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(OrbitConnectTheme.mint.opacity(0.5)))
+                        .shadow(color: green.opacity(0.45), radius: 8)
+                        .offset(x: size * 0.2, y: size * 0.2)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
 struct OrbitRouteSchemeNode: Identifiable {
     let id: String
     let title: String
     let details: [String]
-    let icon: String
+    let role: String
     let tint: Color
+    var protocolName = ""
+    var number: Int?
+}
+
+extension OrbitStatusModel {
+    var displayedRouteSteps: [ClientRouteStep] {
+        if let steps = status?.routeSteps, !steps.isEmpty {
+            return steps
+        }
+        return (status?.chain ?? []).enumerated().map { index, label in
+            let role: String
+            if index == 0 {
+                role = "device"
+            } else if label == "Интернет" {
+                role = "internet"
+            } else if label == "Напрямую" {
+                role = "direct"
+            } else {
+                role = "primary"
+            }
+            return ClientRouteStep(
+                role: role,
+                label: label,
+                server: nil,
+                protocol: nil,
+                ip: nil,
+                countryCode: nil
+            )
+        }
+    }
+
+    var controlRouteNodes: [OrbitRouteSchemeNode] {
+        let routeSteps = displayedRouteSteps.filter {
+            $0.role != "device" && $0.role != "internet"
+        }
+
+        if !routeSteps.isEmpty {
+            return routeSteps.enumerated().map { index, step in
+                let server = step.server?.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ) ?? ""
+                let routeProtocol = step.protocol?.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ) ?? ""
+                let ip = step.ip?.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ) ?? ""
+                var details: [String] = []
+                if !routeProtocol.isEmpty {
+                    details.append("Протокол  \(routeProtocol)")
+                }
+                if !ip.isEmpty {
+                    details.append(
+                        step.role == "static_exit"
+                            ? "Финальный IP  \(ip)"
+                            : "IP выхода шага  \(ip)"
+                    )
+                }
+                if details.isEmpty {
+                    details.append(step.label)
+                }
+
+                return OrbitRouteSchemeNode(
+                    id: "\(step.role)-\(index)",
+                    title: server.isEmpty ? step.label : server,
+                    details: details,
+                    role: step.role,
+                    tint: routeTint(for: step.role),
+                    protocolName: routeProtocol.uppercased(), number: index + 2
+                )
+            }
+        }
+
+        let finalAddress = egressControl.configuration.expectedFinalAddresses.first
+        return [
+            OrbitRouteSchemeNode(
+                id: "static-exit",
+                title: finalAddress ?? "Статический выход",
+                details: [
+                    "Доверенный адрес из настроек",
+                    egressControl.granted == nil ? "Текущий выход не подтверждён" : "Выход подтверждён",
+                ],
+                role: "static_exit",
+                tint: egressControl.snapshot.state == .blocked
+                    ? .red
+                    : OrbitConnectTheme.lavender
+            ),
+        ]
+    }
+
+    private func routeTint(for role: String) -> Color {
+        switch role {
+        case "static_exit": return OrbitConnectTheme.lavender
+        case "direct": return .green
+        case "blocked": return .red
+        default: return OrbitConnectTheme.accent
+        }
+    }
 }
 
 struct OrbitRouteSchemeView: View {
     let nodes: [OrbitRouteSchemeNode]
     let isBlocked: Bool
-    var compact = false
+    var confirmed = false
 
     private let panel = Color(red: 0.018, green: 0.035, blue: 0.094)
     private let panelInk = Color(red: 0.91, green: 0.94, blue: 0.98)
@@ -19,154 +258,45 @@ struct OrbitRouteSchemeView: View {
     private let panelBorder = Color.white.opacity(0.14)
 
     private var routeTint: Color {
-        isBlocked ? .red : OrbitConnectTheme.accent
+        if isBlocked { return .red }
+        return confirmed ? OrbitConnectTheme.mint : panelMuted
+    }
+
+    struct TileLayout: Layout {
+        static let minimum: CGFloat = 190
+
+        static func preferredHeight(width: CGFloat) -> CGFloat {
+            min(width * 9 / 16, 200)
+        }
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let proposed = proposal.width ?? Self.minimum
+            let width = proposed.isFinite ? max(Self.minimum, proposed) : 10000
+            let content = subviews[0].sizeThatFits(.init(width: width, height: nil))
+            return CGSize(width: width, height: max(content.height, Self.preferredHeight(width: width)))
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+        }
     }
 
     var body: some View {
-        if compact {
-            compactRouteContent
-        } else {
-            ViewThatFits(in: .horizontal) {
-                horizontalRouteContent
-                    .frame(minWidth: horizontalMinimumWidth)
-                verticalRouteContent(dense: false)
-            }
+        ViewThatFits(in: .horizontal) {
+            horizontalRouteContent
+                .frame(minWidth: horizontalMinimumWidth, idealWidth: horizontalMinimumWidth, maxWidth: .infinity)
+            verticalRouteContent(dense: true)
         }
     }
 
-    private var compactRouteContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Text("СХЕМА МАРШРУТА")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(panelMuted)
-                    .tracking(1.35)
-                Spacer(minLength: 6)
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(routeTint)
-                        .frame(width: 7, height: 7)
-                    Text(isBlocked ? "Остановлен" : "\(nodes.count + 2) узла")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(panelInk.opacity(0.78))
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Color.black.opacity(0.2), in: Capsule())
-                .overlay(Capsule().stroke(panelBorder))
-            }
-
-            HStack(spacing: 0) {
-                compactEndpoint(icon: "laptopcomputer", title: "Устройство")
-                compactConnector
-
-                if nodes.isEmpty {
-                    compactEmptyNode
-                    compactConnector
-                } else {
-                    ForEach(nodes) { node in
-                        compactNode(node)
-                        compactConnector
-                    }
-                }
-
-                compactEndpoint(icon: "globe", title: "Интернет")
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .padding(12)
-        .routePanel(
-            panel: panel,
-            routeTint: routeTint,
-            border: panelBorder,
-            cornerRadius: 16
-        )
-    }
-
-    private func compactEndpoint(icon: String, title: String) -> some View {
-        VStack(spacing: 5) {
-            ZStack {
-                Circle().fill(routeTint.opacity(0.12))
-                Circle().stroke(routeTint.opacity(0.52), lineWidth: 2)
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(routeTint)
-            }
-            .frame(width: 40, height: 40)
-            Text(title)
-                .font(.system(size: 8, weight: .medium))
-                .foregroundStyle(panelMuted)
-                .lineLimit(1)
-        }
-        .frame(width: 48)
-    }
-
-    private func compactNode(_ node: OrbitRouteSchemeNode) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                Image(systemName: node.icon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(node.tint)
-                    .frame(width: 24, height: 24)
-                    .background(node.tint.opacity(0.22), in: Circle())
-                Text(node.title)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(panelInk)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.68)
-            }
-            Text(nodeSubtitle(node))
-                .font(.system(size: 8, weight: .medium))
-                .foregroundStyle(panelMuted)
-                .lineLimit(1)
-            if let detail = node.details.first {
-                Text(detail)
-                    .font(.system(size: 8).monospacedDigit())
-                    .foregroundStyle(panelInk.opacity(0.72))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.65)
-            }
-        }
-        .padding(9)
-        .frame(minWidth: 70, maxWidth: .infinity, minHeight: 78, alignment: .leading)
-        .background(node.tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(node.tint.opacity(0.55), lineWidth: 1)
-        }
-    }
-
-    private var compactEmptyNode: some View {
-        Text("Маршрут не определён")
-            .font(.system(size: 9, weight: .medium))
-            .foregroundStyle(panelMuted)
-            .frame(minWidth: 70, maxWidth: .infinity, minHeight: 78)
-            .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(panelBorder))
-    }
-
-    private var compactConnector: some View {
-        ZStack {
-            Rectangle()
-                .fill(routeTint.opacity(0.5))
-                .frame(height: 1)
-            Image(systemName: isBlocked ? "xmark" : "chevron.right")
-                .font(.system(size: 7, weight: .bold))
-                .foregroundStyle(routeTint)
-                .frame(width: 16, height: 16)
-                .background(panel, in: Circle())
-                .overlay(Circle().stroke(routeTint.opacity(0.52)))
-        }
-        .frame(width: 18)
-    }
+    private let endpointDiameter: CGFloat = 56
+    private let connectorWidth: CGFloat = 28
+    private let horizontalInset: CGFloat = 12
 
     private var horizontalMinimumWidth: CGFloat {
-        let nodeCount = max(nodes.count, 1)
-        // The settings window has a sidebar, so its useful width is smaller
-        // than the window profile used by screenshot tests. Keep the wide
-        // route close to Orbit's proportions without forcing the mobile
-        // layout while two route nodes still fit comfortably.
-        return 286 + CGFloat(nodeCount) * 268
+        let count = CGFloat(max(nodes.count, 1))
+        return 2 * (horizontalInset + endpointDiameter) + (count + 1) * connectorWidth
+            + count * TileLayout.minimum
     }
 
     private var horizontalRouteContent: some View {
@@ -174,7 +304,7 @@ struct OrbitRouteSchemeView: View {
             routeHeader(dense: false)
 
             HStack(spacing: 0) {
-                endpoint(icon: "laptopcomputer", title: "Устройство", dense: false)
+                endpoint(role: "device", title: "Устройство", dense: false)
                 horizontalConnector
 
                 if nodes.isEmpty {
@@ -186,27 +316,21 @@ struct OrbitRouteSchemeView: View {
                     horizontalConnector
                 } else {
                     ForEach(nodes) { node in
-                        routeTile(
-                            node: node,
-                            dense: false,
-                            fillsWidth: false,
-                            horizontal: true
-                        )
+                        routeTile(node)
                         horizontalConnector
                     }
                 }
 
-                endpoint(icon: "globe", title: "Интернет", dense: false)
+                endpoint(role: "internet", title: "Интернет", dense: false)
             }
             .frame(maxWidth: .infinity, alignment: .center)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, horizontalInset)
         .padding(.vertical, 20)
         .routePanel(
             panel: panel,
-            routeTint: routeTint,
             border: panelBorder,
-            cornerRadius: 20
+            cornerRadius: 22
         )
     }
 
@@ -215,7 +339,7 @@ struct OrbitRouteSchemeView: View {
             routeHeader(dense: dense)
 
             VStack(spacing: 0) {
-                endpoint(icon: "laptopcomputer", title: "Устройство", dense: dense)
+                endpoint(role: "device", title: "Устройство", dense: dense)
                 verticalConnector(dense: dense)
 
                 if nodes.isEmpty {
@@ -227,24 +351,19 @@ struct OrbitRouteSchemeView: View {
                     verticalConnector(dense: dense)
                 } else {
                     ForEach(nodes) { node in
-                        routeTile(
-                            node: node,
-                            dense: dense,
-                            fillsWidth: true,
-                            horizontal: false
-                        )
+                        routeTile(node)
+                            .frame(maxWidth: 420)
                         verticalConnector(dense: dense)
                     }
                 }
 
-                endpoint(icon: "globe", title: "Интернет", dense: dense)
+                endpoint(role: "internet", title: "Интернет", dense: dense)
             }
             .frame(maxWidth: .infinity)
         }
         .padding(dense ? 14 : 22)
         .routePanel(
             panel: panel,
-            routeTint: routeTint,
             border: panelBorder,
             cornerRadius: dense ? 16 : 20
         )
@@ -280,14 +399,20 @@ struct OrbitRouteSchemeView: View {
                 .foregroundStyle(panelMuted)
                 .tracking(1.5)
             Text(
-                isBlocked
-                    ? "Трафик безопасно остановлен"
-                    : "Трафик последовательно проходит все узлы"
+                confirmed && !isBlocked ? "Трафик последовательно проходит все узлы" : "Последние данные о маршруте"
             )
             .font(.system(size: dense ? 13 : 15, weight: .medium))
             .foregroundStyle(panelInk.opacity(0.76))
             .lineLimit(2)
         }
+    }
+
+    private var routeStatus: String {
+        if isBlocked { return "Маршрут остановлен" }
+        guard confirmed else { return "Выход не подтверждён" }
+        let count = nodes.count + 2
+        let unit = (2...4).contains(count) ? "узла" : "узлов"
+        return "Активный маршрут · \(count) \(unit)"
     }
 
     private func statusCapsule(dense: Bool) -> some View {
@@ -296,11 +421,7 @@ struct OrbitRouteSchemeView: View {
                 .fill(routeTint)
                 .frame(width: 8, height: 8)
                 .shadow(color: routeTint.opacity(0.8), radius: 5)
-            Text(
-                isBlocked
-                    ? "Маршрут остановлен"
-                    : "Активный маршрут · \(nodes.count + 2) узла"
-            )
+            Text(routeStatus)
             .font(.system(size: dense ? 11 : 12, weight: .semibold))
             .foregroundStyle(panelInk.opacity(0.8))
         }
@@ -311,107 +432,80 @@ struct OrbitRouteSchemeView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func routeTile(
-        node: OrbitRouteSchemeNode,
-        dense: Bool,
-        fillsWidth: Bool,
-        horizontal: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: dense ? 10 : 14) {
-            if horizontal {
-                HStack(alignment: .top, spacing: 11) {
-                    nodeIcon(node, dense: dense)
-                    Spacer(minLength: 8)
+    private func routeTile(_ node: OrbitRouteSchemeNode) -> some View {
+        TileLayout {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    nodeIcon(node)
+                    Spacer(minLength: 0)
                     nodeStateBadge(node)
                 }
-                nodeHeading(node, dense: dense, lineLimit: 1)
-            } else {
-                HStack(alignment: .top, spacing: 11) {
-                    nodeIcon(node, dense: dense)
-                    nodeHeading(node, dense: dense, lineLimit: 2)
-                    Spacer(minLength: 4)
-                    nodeStateBadge(node)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: dense ? 6 : 8) {
-                ForEach(node.details.prefix(3), id: \.self) { detail in
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Circle()
-                            .fill(node.tint)
-                            .frame(width: 5, height: 5)
+                nodeHeading(node)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(node.details.prefix(3), id: \.self) { detail in
                         Text(detail)
-                            .font(.system(size: dense ? 10 : 11).monospacedDigit())
-                            .foregroundStyle(panelInk.opacity(0.74))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(detail.contains("IP ") && confirmed && !isBlocked
+                                ? OrbitConnectTheme.mint : panelInk.opacity(0.74))
                             .lineLimit(2)
-                            .minimumScaleFactor(0.78)
+                            .help(detail)
                     }
                 }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(panelBorder))
             }
-            .padding(dense ? 9 : 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(panelBorder))
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
-        .padding(dense ? 12 : 15)
-        .frame(
-            minWidth: horizontal ? 268 : nil,
-            maxWidth: horizontal ? 268 : (fillsWidth ? 620 : 330),
-            minHeight: dense ? 128 : 154,
-            alignment: .leading
-        )
-        .background(node.tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 17))
-        .overlay {
-            RoundedRectangle(cornerRadius: 17)
-                .stroke(node.tint.opacity(0.55), lineWidth: 1.2)
-        }
+        .frame(minWidth: TileLayout.minimum, maxWidth: .infinity)
+        .routeSurface(node)
     }
 
-    private func nodeIcon(
-        _ node: OrbitRouteSchemeNode,
-        dense: Bool
-    ) -> some View {
-        Image(systemName: node.icon)
-            .font(.system(size: dense ? 17 : 19, weight: .semibold))
-            .foregroundStyle(node.tint)
-            .frame(width: dense ? 38 : 44, height: dense ? 38 : 44)
-            .background(node.tint.opacity(0.22), in: Circle())
-            .overlay(Circle().stroke(node.tint.opacity(0.45)))
+    private func nodeIcon(_ node: OrbitRouteSchemeNode) -> some View {
+        OrbitRouteIcon(role: node.role, tint: node.tint, size: 40, confirmed: confirmed && !isBlocked)
     }
 
-    private func nodeHeading(
-        _ node: OrbitRouteSchemeNode,
-        dense: Bool,
-        lineLimit: Int
-    ) -> some View {
+    private func nodeHeading(_ node: OrbitRouteSchemeNode) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(node.title)
-                .font(.system(size: dense ? 14 : 16, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(panelInk)
-                .lineLimit(lineLimit)
-                .minimumScaleFactor(0.72)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(node.title)
             Text(nodeSubtitle(node))
-                .font(.system(size: dense ? 10 : 11))
+                .font(.system(size: 11))
                 .foregroundStyle(panelMuted)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func nodeStateBadge(_ node: OrbitRouteSchemeNode) -> some View {
-        Text(isBlocked ? "СТОП" : "ДОВЕРЕН")
-            .font(.system(size: 8, weight: .bold))
-            .foregroundStyle(isBlocked ? Color.red : node.tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(node.tint.opacity(0.12), in: Capsule())
-            .overlay(Capsule().stroke(node.tint.opacity(0.32)))
+        HStack(spacing: 5) {
+            if !node.protocolName.isEmpty {
+                Text(node.protocolName).lineLimit(1)
+                    .foregroundStyle(Color(red: 0.67, green: 0.89, blue: 0.96))
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .background(Color.cyan.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().stroke(Color.cyan.opacity(0.3)))
+            }
+            if let number = node.number {
+                Text(String(number)).foregroundStyle(panelInk.opacity(0.72))
+                    .frame(width: 21, height: 21).background(.black.opacity(0.22), in: Circle())
+                    .overlay(Circle().stroke(panelBorder))
+            }
+        }
+        .font(.system(size: 9, weight: .bold))
     }
 
     private func nodeSubtitle(_ node: OrbitRouteSchemeNode) -> String {
-        if node.id.contains("static") {
+        if node.role == "blocked" { return "Заблокировано" }
+        if node.role == "static_exit" {
             return "Статический выход"
         }
-        if node.id.contains("direct") {
+        if node.role == "direct" {
             return "Прямое подключение"
         }
         return "Основной выход"
@@ -426,73 +520,87 @@ struct OrbitRouteSchemeView: View {
             .font(.system(size: dense ? 13 : 14, weight: .medium))
             .foregroundStyle(panelMuted)
             .frame(
-                minWidth: horizontal ? 268 : nil,
-                maxWidth: horizontal ? 268 : (fillsWidth ? 620 : 330),
+                minWidth: horizontal ? 174 : nil,
+                maxWidth: horizontal ? .infinity : (fillsWidth ? 620 : 330),
                 minHeight: dense ? 128 : 154
             )
-            .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 17))
-            .overlay(RoundedRectangle(cornerRadius: 17).stroke(panelBorder))
+            .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(panelBorder))
     }
 
-    private func endpoint(icon: String, title: String, dense: Bool) -> some View {
-        VStack(spacing: dense ? 6 : 9) {
-            ZStack {
-                Circle().fill(routeTint.opacity(0.12))
-                Circle().stroke(routeTint.opacity(0.52), lineWidth: dense ? 2.5 : 3)
-                Circle()
-                    .stroke(
-                        routeTint.opacity(0.28),
-                        style: StrokeStyle(lineWidth: 1, dash: [3, 3])
-                    )
-                    .padding(dense ? 7 : 9)
-                Image(systemName: icon)
-                    .font(.system(size: dense ? 22 : 27, weight: .medium))
-                    .foregroundStyle(routeTint)
+    private func endpoint(role: String, title: String, dense: Bool) -> some View {
+        let titleView = Text(title)
+            .font(.system(size: dense ? 10 : 11, weight: .medium))
+            .foregroundStyle(panelMuted)
+            .fixedSize()
+        return Group {
+            if dense {
+                VStack(spacing: 6) {
+                    OrbitRouteIcon(role: role, tint: routeTint, size: 60, confirmed: confirmed)
+                    titleView
+                }
+            } else {
+                OrbitRouteIcon(role: role, tint: routeTint, size: endpointDiameter, confirmed: confirmed)
+                    .overlay(alignment: .top) {
+                        titleView.offset(y: endpointDiameter + 9)
+                    }
             }
-            .frame(width: dense ? 68 : 82, height: dense ? 68 : 82)
-
-            Text(title)
-                .font(.system(size: dense ? 10 : 11, weight: .medium))
-                .foregroundStyle(panelMuted)
-                .lineLimit(1)
         }
-        .frame(width: dense ? 80 : 92)
+    }
+
+    private var connectorTint: Color {
+        confirmed && !isBlocked ? OrbitConnectTheme.accent : routeTint
     }
 
     private var horizontalConnector: some View {
         ZStack {
-            Rectangle()
-                .fill(routeTint.opacity(0.5))
-                .frame(height: 1)
-            connectorIcon(systemName: isBlocked ? "xmark" : "arrow.right")
+            HStack(spacing: 24) {
+                Rectangle()
+                Rectangle()
+            }
+            .foregroundStyle(connectorTint.opacity(0.5))
+            .frame(height: 1)
+            connectorIcon(isBlocked ? .x : .arrowRight)
         }
-        .frame(minWidth: 22, maxWidth: 32)
+        .frame(width: connectorWidth)
     }
 
     private func verticalConnector(dense: Bool) -> some View {
         ZStack {
             Rectangle()
-                .fill(routeTint.opacity(0.5))
+                .fill(connectorTint.opacity(0.5))
                 .frame(width: 1)
-            connectorIcon(systemName: isBlocked ? "xmark" : "arrow.down")
+            connectorIcon(isBlocked ? .x : .arrowDown)
         }
         .frame(width: 28, height: dense ? 36 : 44)
     }
 
-    private func connectorIcon(systemName: String) -> some View {
-        Image(systemName: systemName)
-            .font(.system(size: 9, weight: .bold))
-            .foregroundStyle(routeTint)
+    private func connectorIcon(_ symbol: OrbitSymbol) -> some View {
+        symbol.icon(14)
+            .foregroundStyle(connectorTint)
             .frame(width: 24, height: 24)
-            .background(panel, in: Circle())
-            .overlay(Circle().stroke(routeTint.opacity(0.52)))
+            .background(connectorTint.opacity(0.12), in: Circle())
+            .overlay(Circle().stroke(connectorTint.opacity(0.4)))
     }
 }
 
 private extension View {
+    func routeSurface(_ node: OrbitRouteSchemeNode) -> some View {
+        let primary = node.role == "primary"
+        let shape = RoundedRectangle(cornerRadius: 16)
+        return background {
+            ZStack(alignment: .top) {
+                node.tint.opacity(primary ? 0.14 : 0.10)
+                LinearGradient(colors: [node.tint.opacity(primary ? 0.126 : 0.112), .clear],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 64)
+            }.clipShape(shape)
+        }
+        .overlay(shape.stroke(node.tint.opacity(primary ? 0.55 : 0.40)))
+    }
+
     func routePanel(
         panel: Color,
-        routeTint: Color,
         border: Color,
         cornerRadius: CGFloat
     ) -> some View {
@@ -500,13 +608,13 @@ private extension View {
             ZStack {
                 panel
                 RadialGradient(
-                    colors: [routeTint.opacity(0.11), .clear],
-                    center: .center,
+                    colors: [OrbitConnectTheme.accent.opacity(0.095), .clear],
+                    center: .top,
                     startRadius: 10,
-                    endRadius: 420
+                    endRadius: 280
                 )
                 OrbitRouteGrid()
-                    .stroke(Color.white.opacity(0.045), lineWidth: 1)
+                    .stroke(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.031), lineWidth: 1)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))

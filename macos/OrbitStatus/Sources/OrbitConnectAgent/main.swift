@@ -1,4 +1,5 @@
 import CryptoKit
+import OrbitConnectRestart
 import Darwin
 import Foundation
 import OrbitConnectAgentProtocol
@@ -16,29 +17,37 @@ private final class PFController {
 
     private let pfctl = URL(fileURLWithPath: "/sbin/pfctl")
 
-    func setBlocked(_ blocked: Bool) throws {
-        if blocked {
+    func apply(_ plan: FilterPlan) throws {
+        if plan.enforcement != .disabled {
+            // Stage the deny rules first, including when PF is still disabled at boot.
+            try run(["-a", OrbitConnectAgentConstants.anchorName, "-f", "-"], input: plan.rules)
             try ensurePFEnabled()
-            let rules = """
-            pass out quick on lo0 all no state
-            pass out quick inet to { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } no state
-            pass out quick inet6 to { ::1, fc00::/7, fe80::/10, ff00::/8 } no state
-            pass out quick inet proto tcp to 1.1.1.1 port 443 no state
-            pass out quick inet6 proto tcp to 2606:4700:4700::1111 port 443 no state
-            block drop out quick inet all
-            block drop out quick inet6 all
-            """
-            try run(
-                ["-a", OrbitConnectAgentConstants.anchorName, "-f", "-"],
-                input: rules + "\n"
-            )
             // Existing PF states otherwise keep established public connections alive.
             try run(["-F", "states"])
+            installed = try readback()
         } else {
+            installed = nil
             _ = try run(
-                ["-a", OrbitConnectAgentConstants.anchorName, "-F", "all"],
-                acceptsFailure: true
+                ["-a", OrbitConnectAgentConstants.anchorName, "-F", "all"]
             )
+        }
+    }
+
+    private var installed: FilterReadback?
+
+    private func readback() throws -> FilterReadback {
+        let root = try run(["-sr"])
+        let anchor = try run(["-a", OrbitConnectAgentConstants.anchorName, "-sr"])
+        let enabled = try run(["-s", "info"]).contains("Status: Enabled")
+        guard let result = FilterReadback(root: root, anchor: anchor, enabled: enabled) else {
+            throw PFError.command("macOS не подтвердила активные правила Orbit Connect")
+        }
+        return result
+    }
+
+    func verifyFilter() throws {
+        guard let installed, try readback() == installed else {
+            throw PFError.command("Сетевые правила изменились. Требуется повторная проверка.")
         }
     }
 
@@ -96,20 +105,17 @@ private final class AgentService: NSObject, OrbitConnectAgentXPCProtocol {
     private var enforcement: OrbitConnectEnforcement = .disabled
     private var lastError: String?
     private var timer: DispatchSourceTimer?
-    private var needsInitialReconcile = true
+    private var applied: FilterPlan?
+    private var lastAudit = ContinuousClock.now
+    private var checkRestart = true
 
     override init() {
         let url = URL(
             fileURLWithPath: "/Library/Application Support/OrbitConnect/agent-policy.json"
         )
-        if let data = try? Data(contentsOf: url),
-           let saved = try? JSONDecoder().decode(OrbitConnectAgentPolicy.self, from: data)
-        {
-            policy = saved
-        } else {
-            policy = OrbitConnectAgentPolicy(enabled: false)
-        }
+        policy = .startup { try Data(contentsOf: url) }
         super.init()
+        reconcile()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in self?.reconcile() }
@@ -126,10 +132,43 @@ private final class AgentService: NSObject, OrbitConnectAgentXPCProtocol {
     func apply(policy data: Data, withReply reply: @escaping (Data) -> Void) {
         queue.async { [self] in
             do {
-                policy = try JSONDecoder().decode(OrbitConnectAgentPolicy.self, from: data)
-                try persistPolicy()
+                let proposed = try JSONDecoder().decode(OrbitConnectAgentPolicy.self, from: data)
+                if try handleRestart(proposed) {
+                    reply(encodeReply(status: currentStatus()))
+                    return
+                }
+                let previous = policy
+                if proposed.enabled && (applied?.enforcement == .disabled || applied == nil || lastError != nil) {
+                    // Establish the closed baseline before accepting any client exceptions.
+                    policy = OrbitConnectAgentPolicy(enabled: true)
+                    do {
+                        if !previous.enabled { try persistPolicy() }
+                    } catch {
+                        policy = previous
+                        throw error
+                    }
+                    reconcile()
+                    if let lastError { throw PFController.PFError.command(lastError) }
+                }
+                if proposed.enabled, proposed.route != nil,
+                   applied?.permitsGrant(proposed, previous: policy) != true {
+                    policy = OrbitConnectAgentPolicy(enabled: true)
+                    reconcile()
+                    throw PFController.PFError.command("Требуется новая проверка защищённого подключения.")
+                }
+                policy = proposed
                 reconcile()
-                if let lastError { throw PFController.PFError.command(lastError) }
+                do {
+                    if let lastError { throw PFController.PFError.command(lastError) }
+                    // A crash during teardown must not leave the next boot unprotected.
+                    if previous.enabled && !proposed.enabled { try persistPolicy() }
+                } catch {
+                    if previous.enabled && !proposed.enabled {
+                        policy = OrbitConnectAgentPolicy(enabled: true)
+                        reconcile()
+                    }
+                    throw error
+                }
                 reply(encodeReply(status: currentStatus()))
             } catch {
                 reply(encodeReply(error: error.localizedDescription))
@@ -137,16 +176,67 @@ private final class AgentService: NSObject, OrbitConnectAgentXPCProtocol {
         }
     }
 
+    private func handleRestart(_ request: OrbitConnectAgentPolicy) throws -> Bool {
+        let preparing = request.prepareRestart == true
+        guard preparing || checkRestart else { return false }
+        let pending = try RestartNetwork.pending()
+        guard preparing || pending != nil else {
+            checkRestart = false
+            return false
+        }
+        guard let client = request.clientLaunch, policy.enabled, request.enabled else {
+            throw RestartGuard.Failure.unprotected
+        }
+        if pending?.owner == client { throw RestartGuard.Failure.previousSession }
+        policy = OrbitConnectAgentPolicy(enabled: true)
+        applied = nil
+        reconcile()
+        guard lastError == nil, enforcement == .blocked else { throw RestartGuard.Failure.unprotected }
+        checkRestart = true
+        if !preparing { try pf.verifyFilter() }
+        try RestartNetwork.transition(client: client, preparing: preparing, enforcement: enforcement)
+        checkRestart = preparing
+        // Never apply a grant measured before the services were restored.
+        return true
+    }
+
     private func reconcile() {
-        let target = policy.enforcement()
-        guard needsInitialReconcile || target != enforcement || lastError != nil else { return }
+        let needsRoute = policy.route != nil || (policy.probeUntil ?? .distantPast) > Date()
+        let current = needsRoute ? RouteIdentity.current() : nil
+        let plan = FilterPlan(policy, current: current)
+        if plan.enforcement == .blocked {
+            policy.trustedUntil = nil
+            policy.route = nil
+        }
+        if applied == plan && lastError == nil {
+            guard policy.enabled, lastAudit.duration(to: .now) >= .seconds(2) else { return }
+            lastAudit = .now
+            if (try? pf.verifyFilter()) != nil { return }
+            policy = OrbitConnectAgentPolicy(enabled: true)
+            applied = nil
+            reconcile()
+            if lastError == nil {
+                lastError = "Сетевые правила изменились. Повторите проверку подключения."
+                persistStatus()
+            }
+            return
+        }
         do {
-            try pf.setBlocked(target == .blocked)
-            enforcement = target
+            try pf.apply(plan)
+            lastAudit = .now
+            applied = plan
+            enforcement = plan.enforcement
             lastError = nil
-            needsInitialReconcile = false
             persistStatus()
         } catch {
+            if policy.enabled {
+                policy = OrbitConnectAgentPolicy(enabled: true)
+                let closed = FilterPlan(policy, current: nil)
+                if closed != plan, (try? pf.apply(closed)) != nil {
+                    applied = closed
+                    enforcement = .blocked
+                }
+            }
             lastError = error.localizedDescription
             persistStatus()
         }
@@ -156,6 +246,8 @@ private final class AgentService: NSObject, OrbitConnectAgentXPCProtocol {
         OrbitConnectAgentStatus(
             enforcement: enforcement,
             trustedUntil: policy.trustedUntil,
+            appliedExceptions: applied?.exceptions ?? [],
+            appliedRouting: applied?.routing ?? [],
             message: lastError
         )
     }
@@ -170,7 +262,7 @@ private final class AgentService: NSObject, OrbitConnectAgentXPCProtocol {
                 .groupOwnerAccountID: 0,
             ]
         )
-        try JSONEncoder().encode(policy).write(to: policyURL, options: .atomic)
+        try JSONEncoder().encode(OrbitConnectAgentPolicy(enabled: policy.enabled)).write(to: policyURL, options: .atomic)
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o600],
             ofItemAtPath: policyURL.path
@@ -211,7 +303,7 @@ private final class AgentDelegate: NSObject, NSXPCListenerDelegate {
         )
         guard length > 0 else { return false }
         let path = String(cString: buffer)
-        guard path == "/Applications/OrbitConnect.app/Contents/MacOS/OrbitStatus",
+        guard path == OrbitConnectAgentConstants.clientExecutablePath,
               let expected = try? String(
                   contentsOfFile: OrbitConnectAgentConstants.clientHashPath,
                   encoding: .utf8

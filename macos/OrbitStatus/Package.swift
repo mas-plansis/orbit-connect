@@ -13,9 +13,10 @@ let package = Package(
     targets: [
         .target(name: "OrbitConnectPolicy"),
         .target(name: "OrbitConnectAgentProtocol"),
+        .target(name: "OrbitConnectRestart", dependencies: ["OrbitConnectAgentProtocol"]),
         .executableTarget(
             name: "OrbitConnectAgent",
-            dependencies: ["OrbitConnectAgentProtocol"]
+            dependencies: ["OrbitConnectAgentProtocol", "OrbitConnectRestart"]
         ),
         .executableTarget(
             name: "OrbitStatus",
@@ -28,6 +29,7 @@ let package = Package(
             name: "OrbitStatusTests",
             dependencies: [
                 "OrbitStatus",
+                "OrbitConnectRestart",
                 "OrbitConnectPolicy",
                 "OrbitConnectAgentProtocol",
             ]

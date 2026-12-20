@@ -53,8 +53,9 @@ struct ConnectUpdater {
     private static let maximumChecksumSize: Int64 = 1024 * 1024
 
     func install(_ update: ConnectUpdate) async throws -> PreparedConnectUpdate {
-        try Self.validateSource(update.downloadURL)
-        try Self.validateSource(update.checksumURL)
+        guard update.matchesRelease(in: "orbit-connect") || update.matchesRelease(in: "orbit") else {
+            throw ConnectUpdateError.invalidSource
+        }
 
         let fileManager = FileManager.default
         let work = fileManager.temporaryDirectory
@@ -91,26 +92,15 @@ struct ConnectUpdater {
         return try Self.prepareCurrentApplication(with: candidate)
     }
 
-    static func validateSource(_ url: URL) throws {
-        let allowedPrefixes = [
-            "/mas-plansis/orbit-connect/releases/download/",
-            "/mas-plansis/orbit/releases/download/",
-        ]
-        guard url.scheme == "https",
-              url.host == "github.com",
-              url.user == nil,
-              url.password == nil,
-              url.port == nil,
-              url.query == nil,
-              url.fragment == nil,
-              allowedPrefixes.contains(where: url.path.hasPrefix)
-        else {
-            throw ConnectUpdateError.invalidSource
-        }
-    }
-
     private static func download(_ url: URL, to destination: URL, limit: Int64) async throws {
         let (location, response) = try await URLSession.shared.download(from: url)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let source = http.url, source.scheme == "https",
+              let host = source.host, ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].contains(host)
+        else {
+            try? FileManager.default.removeItem(at: location)
+            throw ConnectUpdateError.invalidSource
+        }
         let expected = response.expectedContentLength
         guard expected <= 0 || expected <= limit else {
             try? FileManager.default.removeItem(at: location)

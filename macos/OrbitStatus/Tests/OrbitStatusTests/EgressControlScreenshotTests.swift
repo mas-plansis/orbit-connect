@@ -1,4 +1,5 @@
 import AppKit
+import OrbitConnectAgentProtocol
 import SwiftUI
 import XCTest
 
@@ -6,6 +7,45 @@ import XCTest
 
 @MainActor
 final class EgressControlScreenshotTests: XCTestCase {
+    func testReducedRouteTileProportions() {
+        typealias Tile = OrbitRouteSchemeView.TileLayout
+        for width in stride(from: Tile.minimum, through: 600, by: 1) {
+            let height = Tile.preferredHeight(width: width)
+            XCTAssertLessThan(height, width)
+            if width <= 344 {
+                XCTAssertEqual(height * 16, width * 9, accuracy: 0.001)
+            }
+        }
+    }
+
+    func testOriginalSymbolsAndCountryFlags() {
+        for symbol in OrbitSymbol.allCases {
+            XCTAssertNotNil(symbol.image, "Missing Tabler icon: \(symbol)")
+        }
+        XCTAssertEqual(OrbitStatusModel.flag(for: " de "), "🇩🇪")
+        XCTAssertEqual(OrbitStatusModel.flag(for: "JP"), "🇯🇵")
+        for code in [nil, "", "XX", "DEU", "00", "ДЕ"] {
+            XCTAssertNil(OrbitStatusModel.flag(for: code))
+        }
+    }
+
+    func testThemeChangesReachExistingWindowsAndReturnToSystem() {
+        let app = NSApplication.shared
+        let previous = app.appearance
+        defer { app.appearance = previous }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: Text("Connect")))
+        for mode in [OrbitAppearanceMode.dark, .light, .dark, .system] {
+            mode.apply(to: app)
+            let expected = mode == .dark ? NSAppearance.Name.darkAqua : .aqua
+            if mode == .system {
+                XCTAssertNil(app.appearance)
+                XCTAssertEqual(window.effectiveAppearance.name, app.effectiveAppearance.name)
+            } else {
+                XCTAssertEqual(window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), expected)
+            }
+        }
+    }
+
     private struct ScreenProfile {
         let name: String
         let size: CGSize
@@ -15,6 +55,9 @@ final class EgressControlScreenshotTests: XCTestCase {
         ScreenProfile(name: "wide", size: CGSize(width: 1_180, height: 760)),
         ScreenProfile(name: "medium", size: CGSize(width: 920, height: 720)),
         ScreenProfile(name: "narrow", size: CGSize(width: 760, height: 720)),
+        ScreenProfile(name: "minimum", size: CGSize(width: 760, height: 620)),
+        ScreenProfile(name: "short", size: CGSize(width: 1_180, height: 620)),
+        ScreenProfile(name: "tall", size: CGSize(width: 760, height: 1_024)),
     ]
 
     func testSettingsScreens() throws {
@@ -33,8 +76,26 @@ final class EgressControlScreenshotTests: XCTestCase {
         )
 
         let model = OrbitStatusModel(isDemo: true)
+        let panel = try XCTUnwrap(TunnelServer(address: "10.0.4.2", port: 3123, transport: .tcp))
+        model.egressControl.setPanel(panel)
+        model.egressControl.updateHome(HomeRouter(endpoint: panel, fingerprint: "demo"))
+        model.egressControl.loadDevelopmentDemo(force: true)
+        for profile in profiles {
+            try capture(model: model, section: .control, initiallyExpandedApplicationIDs: [],
+                profile: ScreenProfile(name: "trusted-" + profile.name, size: profile.size),
+                colorScheme: .light, appearance: .aqua, outputURL: outputURL)
+            try capture(model: model, section: .control, initiallyExpandedApplicationIDs: [],
+                profile: ScreenProfile(name: "trusted-" + profile.name, size: profile.size),
+                colorScheme: .dark, appearance: .darkAqua, outputURL: outputURL)
+        }
+        model.egressControl.invalidate(reason: "Проверяем внешний IP через Orbit")
+        XCTAssertNotNil(model.homeExitSummary)
+        model.egressControl.offerRules(OrbitRules(
+            direct: [.init(name: "Example", entries: ["192.0.2.1"])],
+            blocked: [.init(name: "Blocked", entries: ["203.0.113.1"])], skipped: 2))
         let sections: [SettingsSection] = [
             .control,
+            .routing,
             .application,
         ]
         let applicationWithEvents = model.egressControl.configuration.applications
@@ -71,6 +132,26 @@ final class EgressControlScreenshotTests: XCTestCase {
                     appearance: .darkAqua,
                     outputURL: outputURL
                 )
+            }
+        }
+    }
+
+    func testRoutingEditors() throws {
+        guard OrbitRuntime.isDemo, let path = ProcessInfo.processInfo.environment["ORBIT_CONNECT_SCREENSHOT_DIR"]
+        else { throw XCTSkip("Requires isolated screenshot profile") }
+        let model = OrbitStatusModel(isDemo: true)
+        for action in [RoutingAction.direct, .blocked] {
+            for theme in [ColorScheme.light, .dark] {
+                let view = NSHostingView(rootView: RoutingEditor(control: model.egressControl, action: action, expandFirstGroup: true)
+                    .environment(\.colorScheme, theme))
+                view.appearance = NSAppearance(named: theme == .dark ? .darkAqua : .aqua)
+                view.frame = CGRect(x: 0, y: 0, width: 620, height: 580)
+                view.layoutSubtreeIfNeeded()
+                view.displayIfNeeded()
+                let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: rep)
+                let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                try data.write(to: URL(fileURLWithPath: path).appendingPathComponent("routing-\(action.rawValue)-\(theme).png"))
             }
         }
     }
@@ -182,19 +263,46 @@ final class EgressControlScreenshotTests: XCTestCase {
             withIntermediateDirectories: true
         )
 
+        let model = OrbitStatusModel(isDemo: true)
+        let panel = try XCTUnwrap(TunnelServer(address: "10.0.4.2", port: 3123, transport: .tcp))
+        model.egressControl.setPanel(panel)
+        model.egressControl.updateHome(HomeRouter(endpoint: panel, fingerprint: "demo"))
+        model.egressControl.loadDevelopmentDemo(force: true)
+        XCTAssertNotNil(model.homeExitSummary)
         try captureConnectMainScreen(
-            model: OrbitStatusModel(isDemo: true),
+            model: model,
             colorScheme: .light,
             appearance: .aqua,
             outputURL: outputURL
         )
         try captureConnectMainScreen(
-            model: OrbitStatusModel(isDemo: true),
+            model: model,
             colorScheme: .dark,
             appearance: .darkAqua,
             outputURL: outputURL
         )
     }
+
+    #if DEBUG
+    func testAlternativeRouteScreens() throws {
+        guard OrbitRuntime.isDemo, let path = ProcessInfo.processInfo.environment["ORBIT_CONNECT_SCREENSHOT_DIR"],
+              !path.isEmpty else { throw XCTSkip("Requires isolated screenshot profile") }
+        let vpn = try XCTUnwrap(RouteIdentity(name: "utun4", index: 8, source: "192.0.2.1"))
+        for active in [false, true] {
+            let model = OrbitStatusModel(isDemo: true)
+            model.egressControl.previewAlternative(vpn, active: active)
+            XCTAssertEqual(model.state.color, .systemOrange)
+            XCTAssertEqual(model.egressControl.alternativeActive, active)
+            XCTAssertEqual(StatusIconRenderer.image(state: model.state).size.width, 22)
+            let folder = URL(fileURLWithPath: path).appendingPathComponent(active ? "active" : "pending")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for scheme in [ColorScheme.light, .dark] {
+                try captureConnectMainScreen(model: model, colorScheme: scheme,
+                    appearance: scheme == .light ? .aqua : .darkAqua, outputURL: folder)
+            }
+        }
+    }
+    #endif
 
     private func capture(
         model: OrbitStatusModel,
