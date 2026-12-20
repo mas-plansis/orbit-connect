@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import hmac
 import json
 import os
 import re
@@ -179,47 +180,54 @@ def network_fingerprint() -> str:
     return f"{active}|{default_gateway() or ''}"
 
 
-def discovery_candidates(preferred_url: str | None) -> list[str]:
-    candidates: list[str] = []
-
-    def add(value: str | None) -> None:
-        if not value:
-            return
-        normalized = value.strip().rstrip("/")
-        if normalized and normalized not in candidates:
-            candidates.append(normalized)
-
-    gateway = default_gateway()
+def private_gateway(value: str | None) -> bool:
     try:
-        address = ipaddress.ip_address(gateway or "")
+        addr = ipaddress.IPv4Address(value or "")
     except ValueError:
-        return candidates
-    if (
-        not isinstance(address, ipaddress.IPv4Address)
-        or address.is_unspecified
-        or address.is_multicast
-        or address.is_loopback
-    ):
-        return candidates
+        return False
+    return any(addr in ipaddress.IPv4Network(net) for net in
+               ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
-    if preferred_url:
-        try:
-            parsed = urllib.parse.urlsplit(preferred_url.strip())
-            preferred_is_gateway = (
-                parsed.scheme == "http"
-                and parsed.hostname == gateway
-                and parsed.username is None
-                and parsed.password is None
-                and parsed.path in ("", "/")
-                and not parsed.query
-                and not parsed.fragment
-            )
-        except ValueError:
-            preferred_is_gateway = False
-        if preferred_is_gateway:
-            add(preferred_url)
-    add(f"http://{gateway}:3000")
-    return candidates
+
+def discovery_candidates(preferred_url: str | None) -> list[str]:
+    gateway = default_gateway()
+    if not private_gateway(gateway):
+        return []
+    fallback = f"http://{gateway}:3000"
+    try:
+        parsed = urllib.parse.urlsplit((preferred_url or "").strip())
+        if (parsed.scheme == "http" and private_gateway(parsed.hostname)
+                and parsed.username is None and parsed.password is None
+                and parsed.path in ("", "/") and not parsed.query and not parsed.fragment
+                and parsed.port != 0):
+            suffix = f":{parsed.port}" if parsed.port else ""
+            return list(dict.fromkeys([f"http://{gateway}{suffix}", fallback]))
+    except ValueError:
+        pass
+    return [fallback]
+
+
+def gateway_hardware(host: str) -> str | None:
+    if not private_gateway(host):
+        return None
+    rows = _run(["ip", "-4", "neigh", "show", "to", host]).splitlines()
+    if len(rows) != 1:
+        return None
+    fields = rows[0].split()
+    if not fields or fields[0] != host or "lladdr" not in fields:
+        return None
+    pos = fields.index("lladdr") + 1
+    if pos >= len(fields) or not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", fields[pos], re.I):
+        return None
+    raw = bytes.fromhex(fields[pos].replace(":", ""))
+    return raw.hex() if any(raw) and not raw[0] & 1 else None
+
+
+class RouterConfirmation(OrbitError):
+    def __init__(self, url: str, fingerprint: str):
+        super().__init__("Роутер не подтверждён. Ключ не отправлен.")
+        self.url = url
+        self.fingerprint = fingerprint
 
 
 class Settings:
@@ -324,9 +332,23 @@ class _NoRouterRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class OrbitAPI:
-    def __init__(self, version: str, timeout: float = 12.0) -> None:
+    def __init__(self, version: str, timeout: float = 12.0, *, settings: Settings | None = None) -> None:
         self.version = version
         self.timeout = timeout
+        self.settings = settings or Settings()
+
+    def fingerprint(self, base_url: str, token: str) -> str:
+        parsed = urllib.parse.urlsplit(base_url)
+        if not token or base_url not in discovery_candidates(base_url) or not parsed.hostname:
+            raise OrbitError("Адрес панели не совпадает с текущим шлюзом.")
+        hardware = gateway_hardware(parsed.hostname)
+        if not hardware:
+            raise OrbitError("Не удалось определить роутер. Ключ не отправлен.")
+        value = f"router/v1/{hardware}/{parsed.port or 80}".encode()
+        return hmac.digest(token.encode(), value, "sha256").hex()
+
+    def remember(self, fingerprint: str) -> None:
+        self.settings.save({**self.settings.load(), "home_router": fingerprint})
 
     def discover(self, preferred_url: str | None) -> str:
         for candidate in discovery_candidates(preferred_url):
@@ -356,8 +378,8 @@ class OrbitAPI:
     def rebind(self, base_url: str, token: str) -> dict[str, Any]:
         return self._request(base_url, "/api/v1/client/rebind", method="POST", token=token)
 
-    def revoke(self, base_url: str, token: str) -> None:
-        self._request(base_url, "/api/v1/client/link", method="DELETE", token=token)
+    def revoke(self, base_url: str, token: str, *, just_paired: str | None = None) -> None:
+        self._request(base_url, "/api/v1/client/link", method="DELETE", token=token, just_paired=just_paired)
 
     def retry_static_exit(self, base_url: str, token: str) -> dict[str, Any]:
         return self._request(base_url, "/api/v1/client/static-exit/retry", method="POST", token=token)
@@ -431,6 +453,7 @@ class OrbitAPI:
         *,
         method: str = "GET",
         token: str | None = None,
+        just_paired: str | None = None,
         body: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
@@ -440,6 +463,10 @@ class OrbitAPI:
             headers["X-Orbit-Adapter-ID"] = f"linux:{interface}"
             headers["X-Orbit-Adapter-Name"] = interface
         if token:
+            fingerprint = self.fingerprint(base_url, token)
+            rollback = method == "DELETE" and path == "/api/v1/client/link" and fingerprint == just_paired
+            if not rollback and fingerprint != self.settings.load().get("home_router"):
+                raise RouterConfirmation(base_url, fingerprint)
             headers["Authorization"] = f"Bearer {token}"
         data = None
         if body is not None:

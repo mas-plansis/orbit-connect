@@ -22,6 +22,8 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(connection_state({"using_orbit": False}, "off"), "direct")
 
     def test_roaming_and_router_block(self):
+        self.assertEqual(connection_state(None, "pending"), "pending")
+        self.assertEqual(connection_state({"traffic_blocked": True}, "pending"), "blocked")
         self.assertEqual(connection_state(None, "trusted"), "trusted")
         self.assertEqual(connection_state({"static_exit_blocked": True}, "trusted"), "blocked")
 

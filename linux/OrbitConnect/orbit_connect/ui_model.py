@@ -8,6 +8,7 @@ APPEARANCES = {"system": "Системная", "light": "Светлая", "dark"
 CONTROL_TITLES = {
     "off": "Контроль выключен",
     "checking": "Проверяем конечный адрес",
+    "pending": "Сеть соответствует требованиям",
     "trusted": "Доверенный выход подтверждён",
     "blocked": "Внешний трафик приостановлен",
     "error": "Контроль выхода не подтверждён",
@@ -27,6 +28,8 @@ def connection_state(status: dict[str, Any] | None, protection: str) -> str:
         status.get("traffic_blocked") or status.get("static_exit_blocked")
     )):
         return "blocked"
+    if protection == "pending":
+        return "pending"
     if protection in ("checking", "error"):
         return "unknown"
     if protection == "trusted":

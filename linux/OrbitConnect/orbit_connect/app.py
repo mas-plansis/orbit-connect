@@ -15,7 +15,11 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+# GTK owns the GLib main context. The tray uses the timer in _pump_qt.
+# Select the Qt dispatcher before importing Qt, including on Wayland.
+os.environ.setdefault("QT_NO_GLIB", "1")
 
 try:
     from PyQt6.QtCore import Qt
@@ -43,6 +47,7 @@ from .core import (
     OrbitAPI,
     OrbitError,
     OrbitNotFound,
+    RouterConfirmation,
     Settings,
     TokenStore,
     TrafficPauseAlertTracker,
@@ -59,6 +64,7 @@ from .ui_settings import SettingsDialog
 
 COLORS = {
     "unknown": "#94a3b8",
+    "pending": "#f59e0b",
     "orbit": "#22c55e",
     "trusted": "#22c55e",
     "direct": "#ef4444",
@@ -87,6 +93,7 @@ def resource_path(name: str) -> Path:
 def label(text: str = "", css_class: str | None = None, *, xalign: float = 0) -> Gtk.Label:
     widget = Gtk.Label(label=text, xalign=xalign)
     widget.set_line_wrap(True)
+    widget.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
     widget.set_selectable(False)
     if css_class:
         widget.get_style_context().add_class(css_class)
@@ -107,7 +114,8 @@ class OrbitConnectApplication(Gtk.Application):
         except OrbitError as error:
             self.token = None
             self.error_message = str(error)
-        self.api = OrbitAPI(__version__)
+        self.api = OrbitAPI(__version__, settings=self.settings)
+        self.pending_router: RouterConfirmation | None = None
         self.install_kind = detect_install_kind()
         self.updater = LinuxUpdater(self.install_kind)
         self.status: dict[str, Any] | None = None
@@ -536,12 +544,13 @@ class OrbitConnectApplication(Gtk.Application):
         self.settings_dialog.show_all()
         self.settings_dialog.present()
 
-    def _confirm(self, title: str, message: str, action: str, *, code: bool = False) -> bool:
+    def _confirm(self, title: str, message: str, action: str, *, code: bool = False, cancel: str = "Отменить") -> bool:
         dialog = Gtk.MessageDialog(
             transient_for=self.settings_dialog or self.window,
             modal=True, message_type=Gtk.MessageType.WARNING,
-            buttons=Gtk.ButtonsType.CANCEL, text=title,
+            buttons=Gtk.ButtonsType.NONE, text=title,
         )
+        dialog.add_button(cancel, Gtk.ResponseType.CANCEL)
         accept = dialog.add_button(action, Gtk.ResponseType.OK)
         if code:
             expected = str(1000 + secrets.randbelow(9000))
@@ -569,6 +578,37 @@ class OrbitConnectApplication(Gtk.Application):
             self._update_indicator()
         return True
 
+    def approve_network(self) -> None:
+        if self.control_busy or self.updating:
+            return
+        snapshot = self.control_snapshot
+        if snapshot.state == "trusted":
+            self._run_control(self.control.close_network)
+            return
+        if snapshot.state != "pending" or self._connection_state() != "pending":
+            return
+        if self._confirm("Сеть соответствует требованиям",
+                         f"Доверенный IP {snapshot.expected_ip}. Открыть доступ к этой сети?",
+                         "Открыть", cancel="Закрыть"):
+            self._run_control(lambda: self.control.approve(snapshot.challenge))
+
+    def update_exceptions(self) -> None:
+        if self.control_busy or self.updating or not self.control_enabled or not self.settings_dialog:
+            return
+        endpoint = self.settings_dialog.endpoint.get_text().strip()
+        if endpoint == self.control_snapshot.endpoint:
+            return
+        if self._confirm("Изменить прямые исключения?",
+                         "Доступ к сети закроется до повторного подтверждения. "
+                         "Все приложения смогут обращаться напрямую по указанным адресам во всех сетях. "
+                         f"Исключения после сохранения {endpoint or 'нет'}.",
+                         "Сохранить", code=True):
+            self._run_control(lambda: self.control.update_exceptions(endpoint), self._retry_panel)
+
+    def _retry_panel(self) -> None:
+        self.discovery_retry.reset()
+        self.refresh()
+
     def toggle_control(self) -> None:
         if self.control_busy or self.updating:
             return
@@ -581,11 +621,13 @@ class OrbitConnectApplication(Gtk.Application):
             ):
                 self._run_control(self.control.disable)
             return
+        endpoint = self.settings_dialog.endpoint.get_text().strip() if self.settings_dialog else ""
+        exceptions = endpoint or "нет"
         if not self._confirm(
             "Включить контроль выхода?",
-            "Системный агент будет проверять внешний IPv4 до отключения защиты или "
-            "перезагрузки компьютера. Внешний IPv6 будет заблокирован. "
-            "Потребуется подтверждение администратора.",
+            "Доступ закроется до подтверждения защищённого маршрута. "
+            "Контроль сохранится после перезагрузки. Внешний IPv6 будет заблокирован. "
+            f"Прямые исключения для всех приложений (на весь срок контроля) {exceptions}.",
             "Включить",
         ):
             return
@@ -597,11 +639,12 @@ class OrbitConnectApplication(Gtk.Application):
             status = self.api.status(self.api.discover(preferred), token)
             if token != self.token or epoch != self.network_epoch:
                 raise OrbitError("Сеть изменилась. Повторите проверку.")
-            self.control.enable(status)
+            self.control.enable(status, endpoint)
 
         self._run_control(enable)
 
-    def _run_control(self, operation: Callable[[], None], after: Callable[[], None] | None = None) -> None:
+    def _run_control(self, operation: Callable[[], None], after: Callable[[], None] | None = None,
+                     *, require_disabled: bool = False) -> None:
         self.control_busy = True
         self.control_error = ""
         if self.settings_dialog:
@@ -616,7 +659,7 @@ class OrbitConnectApplication(Gtk.Application):
             except Exception:
                 self.control_error = "Не удалось изменить режим контроля выхода."
             self._refresh_control()
-            if after and self.control_enabled and not self.control_error:
+            if require_disabled and self.control_enabled and not self.control_error:
                 self.control_error = "Отключение контроля выхода не подтверждено."
             self._render()
             if self.control_error:
@@ -640,7 +683,7 @@ class OrbitConnectApplication(Gtk.Application):
             "Контроль выхода будет отключён. Внешний трафик снова станет доступен без проверки IP.",
             "Закрыть", code=True,
         ):
-            self._run_control(self.control.disable, self.quit)
+            self._run_control(self.control.disable, self.quit, require_disabled=True)
 
     def _poll(self) -> bool:
         now = time.monotonic()
@@ -649,6 +692,7 @@ class OrbitConnectApplication(Gtk.Application):
             self.last_network_check = now
             fingerprint = network_fingerprint()
             if fingerprint != self.last_network:
+                self.pending_router = None
                 self.last_network = fingerprint
                 self.network_epoch += 1
                 self.status = None
@@ -677,7 +721,27 @@ class OrbitConnectApplication(Gtk.Application):
             latest = self.api.rebind(base_url, self.token or "")
         return base_url, latest
 
+    def confirm_router(self, candidate: RouterConfirmation) -> None:
+        if not self.token or self.pending_router is not candidate:
+            return
+        if not self._confirm("Это ваш роутер с Orbit?",
+                             f"Connect отправит ключ привязки на {candidate.url}. "
+                             "Подтверждайте только в своей сети. Это не откроет доступ в интернет.",
+                             "Подтвердить"):
+            return
+        try:
+            if self.api.fingerprint(candidate.url, self.token or "") != candidate.fingerprint:
+                raise OrbitError("Роутер изменился. Повторите проверку.")
+            self.api.remember(candidate.fingerprint)
+        except (OSError, OrbitError) as error:
+            self._handle_error(str(error))
+            return
+        self.pending_router = None
+        self.discovery_retry.reset()
+        self.refresh()
+
     def _apply_status(self, result: tuple[str, dict[str, Any]]) -> None:
+        self.pending_router = None
         self.base_url, self.status = result
         self.device = str(self.status.get("device") or self.device)
         self.discovery_retry.reset()
@@ -704,16 +768,25 @@ class OrbitConnectApplication(Gtk.Application):
 
         def work() -> tuple[str, str, str, dict[str, Any] | None]:
             base_url = self.api.discover(self.base_url)
+            before = self.api.fingerprint(base_url, key)
             result = self.api.pair(base_url, key)
+            if self.api.fingerprint(base_url, key) != before:
+                raise OrbitError("Роутер изменился во время привязки.")
+            router = self.api.fingerprint(base_url, result.token)
             try:
                 self.store.save(result.token)
             except (OrbitError, OSError):
                 try:
-                    self.api.revoke(base_url, result.token)
+                    self.api.revoke(base_url, result.token, just_paired=router)
                 except OrbitError:
                     pass
                 raise OrbitError("Не удалось сохранить ключ. Проверьте системное хранилище секретов.")
             latest = None
+            try:
+                self.api.remember(router)
+            except OSError:
+                # The credential is already saved. Require explicit confirmation on retry.
+                return base_url, result.token, result.device, None
             try:
                 latest = self.api.status(base_url, result.token)
             except OrbitError:
@@ -723,6 +796,7 @@ class OrbitConnectApplication(Gtk.Application):
         self._submit(work, self._apply_pairing, pairing=True)
 
     def _apply_pairing(self, result: tuple[str, str, str, dict[str, Any] | None]) -> None:
+        self.pending_router = None
         self.base_url, self.token, self.device, self.status = result
         self.pairing_key = ""
         self.discovery_retry.reset()
@@ -737,10 +811,10 @@ class OrbitConnectApplication(Gtk.Application):
         protected = self.control.enabled
         message = "Приложение потеряет доступ к Orbit. Настройки на роутере сохранятся."
         if protected:
-            message += " Контроль выхода на компьютере будет отключён."
+            message += " Доступ к сети закроется. Контроль выхода останется включён."
         if self._confirm("Разорвать связь с Orbit?", message, "Разорвать связь", code=protected):
             if protected:
-                self._run_control(self.control.disable, self._unlink)
+                self._run_control(self.control.close_network, self._unlink)
             else:
                 self._unlink()
 
@@ -824,7 +898,11 @@ class OrbitConnectApplication(Gtk.Application):
             if not stale or pairing:
                 try:
                     result = future.result()
+                except RouterConfirmation as error:
+                    self.pending_router = error
+                    self._handle_error(str(error), polling)
                 except OrbitNotFound as error:
+                    self.pending_router = None
                     self._handle_not_found(str(error))
                 except Exception as error:
                     self._handle_error(str(error), polling)
@@ -881,6 +959,7 @@ class OrbitConnectApplication(Gtk.Application):
         title = {
             "unknown": "Orbit Connect: состояние неизвестно",
             "orbit": "Orbit Connect: подключено через Orbit",
+            "pending": "Orbit Connect: сеть соответствует требованиям. Доступ пока закрыт.",
             "trusted": "Orbit Connect: доверенный выход подтверждён",
             "direct": "Orbit Connect: прямой выход",
             "blocked": "Orbit Connect: трафик приостановлен",
@@ -966,6 +1045,11 @@ class OrbitConnectApplication(Gtk.Application):
             self.content.pack_start(self._status_content(), False, False, 0)
         else:
             self.content.pack_start(self._pairing_card(), False, False, 0)
+        if self.token and self.pending_router:
+            candidate = self.pending_router
+            button = Gtk.Button(label="Подтвердить роутер")
+            button.connect("clicked", lambda *_: self.confirm_router(candidate))
+            self.content.pack_start(button, False, False, 0)
         if self.error_message:
             error = label(self.error_message, "error")
             self.content.pack_start(error, False, False, 0)
@@ -1006,7 +1090,7 @@ class OrbitConnectApplication(Gtk.Application):
         card.get_style_context().add_class("card")
         card.pack_start(label("Связать с Orbit", "heading"), False, False, 0)
         card.pack_start(
-            label("В Orbit откройте «Устройства», выберите меню устройства и нажмите «Связать по ключу».", "muted"),
+            label("В разделе «Устройства» выберите компьютер, откройте «Связь с приложением» и нажмите «Создать ключ».", "muted"),
             False,
             False,
             0,
@@ -1054,6 +1138,11 @@ class OrbitConnectApplication(Gtk.Application):
             warning.add(disable)
             content.add(warning)
         if self.control_enabled:
+            if self.protection == "trusted" or self._connection_state() == "pending":
+                title = "Закрыть доступ" if self.protection == "trusted" else "Открыть доступ к этой сети?"
+                approve = Gtk.Button(label=title)
+                approve.connect("clicked", lambda *_: self.approve_network())
+                content.add(approve)
             protection = Gtk.Button(label=CONTROL_TITLES[self.protection])
             protection.connect("clicked", lambda *_: self.open_settings())
             content.add(protection)
@@ -1119,9 +1208,13 @@ class OrbitConnectApplication(Gtk.Application):
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         title = step.get("label") or step.get("server") or "Маршрут"
         details = " · ".join(value for value in [step.get("protocol"), step.get("server"), step.get("country_code"), step.get("ip")] if value)
-        text.pack_start(label(title, "heading"), False, False, 0)
-        if details:
-            text.pack_start(label(details, "caption"), False, False, 0)
+        for value, style in ((title, "heading"), (details, "caption")):
+            if value:
+                field = label(value, style)
+                field.set_line_wrap(False)
+                field.set_ellipsize(Pango.EllipsizeMode.END)
+                field.set_tooltip_text(value)
+                text.pack_start(field, False, False, 0)
         row.pack_start(text, True, True, 0)
         if role == "static_exit":
             state = self._connection_state()
