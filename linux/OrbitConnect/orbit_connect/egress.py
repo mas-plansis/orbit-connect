@@ -10,7 +10,7 @@ import stat
 import subprocess
 import time
 
-from .egress_agent import AGENT, ENV, LEASE, STATE, public_ip
+from .egress_agent import AGENT, CONFIG, ENV, LEASE, PROTOCOL, STATE, endpoint_rule, public_ip
 
 
 class EgressError(RuntimeError):
@@ -24,6 +24,8 @@ class Snapshot:
     installed: bool
     expected_ip: str = ""
     measured_ip: str = ""
+    challenge: str = ""
+    endpoint: str = ""
 
 
 def trusted_address(status: dict | None) -> str:
@@ -35,7 +37,7 @@ def trusted_address(status: dict | None) -> str:
             return public_ip(str(status.get("final_ip")))
         except ValueError:
             pass
-    raise EgressError("Подключитесь к домашнему Orbit с рабочим статическим выходом IPv4.")
+    raise EgressError("Подключитесь к привязанному Orbit с рабочим статическим выходом IPv4.")
 
 
 def installed() -> bool:
@@ -50,7 +52,7 @@ def installed() -> bool:
         return False
     return (os.access(AGENT, os.X_OK) and Path("/run/systemd/system").is_dir()
             and all(shutil.which(tool, path=ENV["PATH"])
-                    for tool in ("nft", "ip", "systemd-run", "systemctl", "pkexec")))
+                    for tool in ("nft", "ip", "systemctl", "pkexec")))
 
 
 def authorize(*args: str) -> None:
@@ -64,39 +66,80 @@ def authorize(*args: str) -> None:
 class EgressControl:
     @property
     def enabled(self) -> bool:
-        return STATE.exists()
+        return CONFIG.exists() or STATE.exists()
 
     @property
     def snapshot(self) -> Snapshot:
         ready = installed()
         messages = {
+            "pending": "Сеть соответствует требованиям. Открыть доступ к этой сети?",
             "trusted": "Внешний IP совпадает с доверенным.",
             "checking": "Проверяем внешний IP. Доступ в интернет приостановлен.",
             "blocked": "Внешний IP не подтверждён. Доступ в интернет приостановлен.",
         }
         try:
             data = json.loads(STATE.read_text(encoding="utf-8"))
+            if data.get("protocol") != PROTOCOL:
+                return Snapshot("error", "Прежний агент не поддерживает строгую проверку. "
+                                "Отключите контроль и включите его заново в сети привязанного Orbit.", ready)
             age = time.clock_gettime(time.CLOCK_BOOTTIME) - data["updated"]
             if (not ready or not 0 <= age < LEASE - 1
                     or not Path("/proc", str(int(data["pid"]))).is_dir()):
                 raise ValueError("Stale status")
             state = data["state"]
-            return Snapshot(state, messages[state], ready, data["expected_ip"], data["measured_ip"])
+            if state in ("pending", "trusted") and public_ip(data["expected_ip"]) != data["measured_ip"]:
+                raise ValueError("Invalid address")
+            if state == "pending" and not data.get("challenge"):
+                raise ValueError("Missing challenge")
+            return Snapshot(state, messages[state], ready, data["expected_ip"], data["measured_ip"],
+                            data.get("challenge", ""), data.get("endpoint", ""))
         except FileNotFoundError:
+            if CONFIG.exists():
+                return Snapshot("error", "Защита настроена, но агент не подтвердил блокировку.", ready)
             message = ("Контроль выхода выключен." if ready else
                        "Нужны системный пакет Orbit Connect, nftables, systemd и polkit.")
             return Snapshot("off", message, ready)
         except (OSError, KeyError, TypeError, ValueError, AttributeError):
             return Snapshot("error", "Системный агент не подтвердил состояние защиты.", ready)
 
-    def enable(self, status: dict) -> None:
+    def close_network(self) -> None:
+        if not self.enabled or not installed():
+            raise EgressError("Системный агент недоступен. Проверьте состояние защиты.")
+        authorize("close")
+
+    def approve(self, challenge: str) -> None:
+        snapshot = self.snapshot
+        if not challenge or snapshot.state != "pending" or snapshot.challenge != challenge:
+            raise EgressError("Сеть изменилась. Дождитесь повторной проверки.")
+        authorize("approve", challenge)
+
+    def enable(self, status: dict, endpoint: str = "") -> None:
         expected = trusted_address(status)
         if not installed():
             raise EgressError("Для контроля выхода установите системный пакет, nftables, systemd и polkit.")
-        authorize("enable", expected)
+        try:
+            endpoint_rule(endpoint)
+        except ValueError as exc:
+            raise EgressError("Укажите до 8 исключений через запятую в формате tcp:192.0.2.1:443.") from exc
+        authorize("enable", expected, endpoint)
         snapshot = self.snapshot
         if snapshot.expected_ip != expected:
             raise EgressError("Системный агент не подтвердил применение правил.")
+
+    def update_exceptions(self, endpoint: str) -> None:
+        if not installed() or not CONFIG.exists():
+            raise EgressError("Системный агент недоступен.")
+        try:
+            endpoint_rule(endpoint)
+        except ValueError as exc:
+            raise EgressError("Укажите до 8 исключений через запятую в формате tcp:192.0.2.1:443.") from exc
+        authorize("exceptions", endpoint)
+        for _ in range(25):
+            current = self.snapshot
+            if current.state in ("checking", "blocked", "pending") and current.endpoint == endpoint:
+                return
+            time.sleep(0.2)
+        raise EgressError("Агент не подтвердил новые исключения.")
 
     def disable(self) -> None:
         if self.enabled:

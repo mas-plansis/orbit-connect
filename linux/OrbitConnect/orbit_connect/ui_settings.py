@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 from gi.repository import Gtk
 
+from .core import discovery_candidates
 from .egress import EgressError, trusted_address
 from .ui_model import APPEARANCES, CONTROL_TITLES
 
@@ -58,20 +60,43 @@ class SettingsDialog(Gtk.Dialog):
         panel.add(text(
             "Connect сверяет внешний IP с адресом статического выхода Orbit. "
             "При смене сети внешний трафик компьютера блокируется до подтверждения адреса. "
-            "Локальная сеть остаётся доступной.", "muted",
+            "Для доступа к панели или серверу укажите протокол, IPv4 и порт через двоеточие. Разделяйте исключения запятыми.", "muted",
         ))
         self.control_title = text("", "heading")
         self.control_message = text("", "muted")
         self.addresses = text("", "caption")
         self.addresses.set_selectable(True)
+        self.endpoint = Gtk.Entry()
+        self.endpoint.set_placeholder_text("Протокол, IPv4 и порт через двоеточие")
+        self.add_panel = Gtk.Button(label="Добавить панель Orbit")
+        self.add_panel.connect("clicked", self._add_panel)
+        self.endpoint.set_tooltip_text("Прямые исключения для всех приложений. До 8 адресов через запятую.")
+        self.loaded_endpoint = None
+        self.save_exceptions = Gtk.Button(label="Сохранить исключения")
+        self.save_exceptions.set_no_show_all(True)
+        self.save_exceptions.connect("clicked", lambda *_: self.app.update_exceptions())
+        self.approve = Gtk.Button(label="Открыть доступ к этой сети?")
+        self.approve.set_no_show_all(True)
+        self.approve.connect("clicked", lambda *_: self.app.approve_network())
         self.action = Gtk.Button()
         self.action.connect("clicked", lambda *_: self.app.toggle_control())
-        for widget in (self.control_title, self.control_message, self.addresses, self.action):
+        for widget in (self.control_title, self.control_message, self.addresses, self.endpoint, self.add_panel, self.save_exceptions, self.approve, self.action):
             panel.add(widget)
         page.add(panel)
         self.route = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         page.add(self.route)
         self.last_route = None
+
+    def _add_panel(self, *_args: Any) -> None:
+        candidates = discovery_candidates(self.app.base_url)
+        if not candidates:
+            self.control_message.set_text("Не удалось определить локальный адрес роутера.")
+            return
+        panel = urlsplit(candidates[0])
+        entry = f"tcp:{panel.hostname}:{panel.port or 80}"
+        items = [item.strip() for item in self.endpoint.get_text().split(",") if item.strip()]
+        if entry not in items:
+            self.endpoint.set_text(", ".join([*items, entry]))
 
     def refresh(self) -> None:
         app = self.app
@@ -90,12 +115,25 @@ class SettingsDialog(Gtk.Dialog):
         if app.control_busy:
             message = "Ожидаем подтверждения системного агента…"
         elif not eligible and not app.control_error and not app.control_enabled and snapshot.installed:
-            message = "Для включения подключитесь к домашнему Orbit с рабочим статическим выходом IPv4."
+            message = "Для включения подключитесь к привязанному Orbit с рабочим статическим выходом IPv4."
         self.control_message.set_text(message or "")
         self.addresses.set_text(
             f"Доверенный IP   {snapshot.expected_ip or 'Не получен'}\n"
             f"Текущий IP        {snapshot.measured_ip or 'Не определён'}"
         )
+        if not app.control_enabled:
+            self.loaded_endpoint = None
+        elif snapshot.state != "error" and snapshot.endpoint != self.loaded_endpoint:
+            self.loaded_endpoint = snapshot.endpoint
+            self.endpoint.set_text(snapshot.endpoint)
+        editable = not app.control_busy and not app.updating
+        self.endpoint.set_sensitive(editable)
+        self.add_panel.set_sensitive(editable)
+        self.save_exceptions.set_visible(app.control_enabled)
+        self.save_exceptions.set_sensitive(editable and snapshot.state != "error")
+        self.approve.set_label("Закрыть доступ" if app.protection == "trusted" else "Открыть доступ к этой сети?")
+        self.approve.set_visible(app.protection == "trusted" or app._connection_state() == "pending")
+        self.approve.set_sensitive(not app.control_busy and not app.updating)
         self.action.set_label("Отключить контроль" if app.control_enabled else "Включить контроль")
         self.action.set_sensitive(not app.control_busy and not app.updating and (app.control_enabled or (
             snapshot.installed and eligible

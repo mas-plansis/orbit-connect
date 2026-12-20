@@ -35,11 +35,13 @@ def make_status_icons(destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     logo_path = ROOT / "packaging" / "orbit-menu-icon.svg"
     logo_text = logo_path.read_text(encoding="utf-8")
-    sized_logo = logo_text.replace("<svg ", '<svg width="64" height="64" ', 1)
+    window_logo = logo_text.replace("path,polygon,.cls-2,.cls-3{fill:#009ee3}", "path,polygon{fill:#1d1d1b}.cls-2,.cls-3{fill:#32bdb4}")
+    sized_logo = window_logo.replace("<svg ", '<svg width="64" height="64" ', 1)
     (destination / "orbit-window-icon.svg").write_text(sized_logo, encoding="utf-8")
     logo_body = logo_text[logo_text.index(">") + 1 : logo_text.rindex("</svg>")]
     badges = {
         "unknown": "#94a3b8",
+        "pending": "#f59e0b",
         "orbit": "#22c55e",
         "direct": "#ef4444",
         "blocked": "#ef4444",
@@ -109,6 +111,9 @@ def populate_install_root(root: Path, assets: Path) -> None:
     binary = root / "usr" / "bin"
     copy_tree(ROOT / "orbit_connect", library / "orbit_connect")
     (library / "orbit_connect/egress_agent.py").chmod(0o755)
+    units = root / "usr/lib/systemd/system"
+    units.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "packaging/orbit-connect-egress.service", units / "orbit-connect-egress.service")
     copy_tree(assets, share / "orbit-connect")
     binary.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "packaging" / "orbit-connect", binary / "orbit-connect")

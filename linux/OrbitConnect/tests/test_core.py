@@ -9,6 +9,9 @@ from orbit_connect.core import (
     DISCOVERY_RETRY_DELAYS,
     DiscoveryRetrySchedule,
     OrbitAPI,
+    OrbitError,
+    RouterConfirmation,
+    gateway_hardware,
     TrafficPauseAlertTracker,
     default_interface,
     discovery_candidates,
@@ -53,6 +56,46 @@ class CoreTests(unittest.TestCase):
         with patch("orbit_connect.core.default_gateway", return_value="192.168.50.1"):
             values = discovery_candidates("http://192.168.1.1:3000")
         self.assertEqual(values, ["http://192.168.50.1:3000"])
+
+    def test_dynamic_router_identity_and_custom_port(self):
+        with patch("orbit_connect.core.default_gateway") as gateway, \
+                patch("orbit_connect.core.gateway_hardware") as hardware, \
+                patch("urllib.request.OpenerDirector.open") as send, \
+                TemporaryDirectory() as directory, patch.dict("os.environ", XDG_CONFIG_HOME=directory):
+            api = OrbitAPI("test")
+            gateway.return_value = "10.1.4.254"
+            hardware.return_value = "first"
+            old = "http://10.1.4.254:8008"
+            with self.assertRaises(RouterConfirmation):
+                api.status(old, "synthetic")
+            first = api.fingerprint(old, "synthetic")
+            api.remember(first)
+            gateway.return_value = "172.20.2.9"
+            moved = "http://172.20.2.9:8008"
+            self.assertEqual(discovery_candidates(old), [moved, "http://172.20.2.9:3000"])
+            self.assertEqual(api.fingerprint(moved, "synthetic"), first)
+            with self.assertRaises(OrbitError):
+                api.status(old, "synthetic")
+            with self.assertRaises(RouterConfirmation):
+                api.status(moved, "another")
+            hardware.return_value = "replacement"
+            with self.assertRaises(RouterConfirmation):
+                api.status(moved, "synthetic")
+            hardware.return_value = None
+            with self.assertRaises(OrbitError):
+                api.status(moved, "synthetic")
+            gateway.return_value = "8.8.8.8"
+            self.assertEqual(discovery_candidates(old), [])
+            send.assert_not_called()
+
+    def test_hardware_address_requires_a_unique_neighbor(self):
+        with patch("orbit_connect.core._run") as read:
+            row = "10.0.4.7 dev eth0 lladdr 02:00:00:00:00:11 REACHABLE"
+            read.return_value = row
+            self.assertEqual(gateway_hardware("10.0.4.7"), "020000000011")
+            for value in (row + "\n" + row, "10.0.4.7 dev eth0 INCOMPLETE", ""):
+                read.return_value = value
+                self.assertIsNone(gateway_hardware("10.0.4.7"))
 
     def test_discovery_has_no_fixed_fallback_without_gateway(self):
         with patch("orbit_connect.core.default_gateway", return_value=None):
@@ -123,7 +166,13 @@ class CoreTests(unittest.TestCase):
             patch("orbit_connect.core.default_interface", return_value="enp9s0"),
             patch("urllib.request.OpenerDirector.open", return_value=Response()) as urlopen,
         ):
-            OrbitAPI("0.1.0").status("http://orbit.home", "token")
+            with TemporaryDirectory() as directory, patch.dict("os.environ", XDG_CONFIG_HOME=directory), \
+                    patch("orbit_connect.core.default_gateway", return_value="10.0.0.7"), \
+                    patch("orbit_connect.core.gateway_hardware", return_value="example"):
+                api = OrbitAPI("0.1.0")
+                url = "http://10.0.0.7:3000"
+                api.remember(api.fingerprint(url, "token"))
+                api.status(url, "token")
 
         request = urlopen.call_args.args[0]
         self.assertEqual(request.get_header("X-orbit-adapter-id"), "linux:enp9s0")
